@@ -25,6 +25,7 @@ option(BUILD_2026_Bicker_et_al_Memilio_paper-Fig6_d "Build simulations from fold
 option(BUILD_2026_Bicker_et_al_Memilio_paper-Fig6_e "Build simulations from folder 2026_Bicker_et_al_Memilio_paper for Figure 6e." OFF)
 option(BUILD_2026_Wendler_et_al_Higher_order "Build simulations from folder 2026_Wendler_et_al_Higher_order_IDE." OFF)
 option(BUILD_2026_Zunker_et_al_High_performance "Build simulations from folder 2026_Zunker_et_al_High_performance_metapopulation." OFF)
+option(BUILD_2026_Schmieding_Zunker_et_al_Simultaneous "Build simulations from folder 2026_Schmieding_Zunker_et_al_Simultaneous_flow_computations." OFF)
 
 # We require the library hdf5 for all targets.
 find_package(HDF5 REQUIRED)
@@ -198,4 +199,13 @@ if(BUILD_2026_Zunker_et_al_High_performance)
 
   execute_process(COMMAND cmake ".." WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/2026_Zunker_et_al_High_performance_metapopulation/build")
   execute_process(COMMAND cmake "--build" "." "-j${NUM_JOBS_BUILD}" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/2026_Zunker_et_al_High_performance_metapopulation/build")
+endif()
+
+if(BUILD_2026_Schmieding_Zunker_et_al_Simultaneous)
+  if(NOT EXISTS "${CMAKE_SOURCE_DIR}/2026_Schmieding_Zunker_et_al_Simultaneous_flow_computations/build")
+    execute_process(COMMAND mkdir "build/" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/2026_Schmieding_Zunker_et_al_Simultaneous_flow_computations")
+  endif()
+
+  execute_process(COMMAND cmake ".." WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/2026_Schmieding_Zunker_et_al_Simultaneous_flow_computations/build")
+  execute_process(COMMAND cmake "--build" "." "-j${NUM_JOBS_BUILD}" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/2026_Schmieding_Zunker_et_al_Simultaneous_flow_computations/build")
 endif()

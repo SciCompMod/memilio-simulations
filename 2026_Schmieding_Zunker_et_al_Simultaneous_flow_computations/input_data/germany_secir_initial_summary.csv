@@ -1,0 +1,9 @@
+key,value
+start_date,2020-10-15
+end_date,2020-12-20
+county_nodes,400
+age_groups,6
+compartments_per_age_group,8
+transitions_per_age_group,10
+total_population,83577140
+source_example,pycode/examples/simulation/2020_npis_sarscov2_wildtype_germany.py

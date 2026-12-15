@@ -1,0 +1,4 @@
+build/
+results/
+figures/
+!input_data/*.csv
