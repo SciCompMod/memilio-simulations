@@ -1,0 +1,34 @@
+# open_full_10k: the open (import-driven) regime on the full model document.
+# N = 10,000: a small experiment for the tests; no step of scripts/run generates it.
+#
+# Results go to results/open_full_10k/, next to copies of this file and of the model document.
+# Under this name only [pool] and [analysis] may change later; anything else is refused. See ctsurv/experiment.py.
+
+[run]
+name = "open_full_10k"
+model = "full"                  # ctsurv/models/<name>.toml
+regime = "open"
+prior = "broad"                    # a [prior_settings] entry of the model
+population = 10000
+
+[design]
+# Tests per 100k people per day, AVERAGED over the run: a cadence-3 run tests 3x this on each of a
+# third as many sampling days, so cadences compete at equal cost. Each run draws its rate
+# log-uniformly from [rate_lo, rate_hi] and its cadence uniformly from periods.
+rate_lo = 5000
+rate_hi = 30000
+periods = [1, 2, 3]
+
+[pool]
+# Runs per pool (a whole number of 2,000-run blocks), and the seed indices to generate. Seed k draws
+# the same random numbers for run n in every experiment, so seed_1 pools are paired across the
+# models. Raising runs and rerunning adds blocks; adding a seed adds a replicate pool.
+runs = 40000
+seeds = [1]
+
+[analysis]
+# Runs per split an analysis uses: the FIRST n of each split in run_id order, every window of each.
+# The split is run_id mod 13: 10 train, 1 val, 2 test of every 13 runs (pool.split_of).
+n_train = 31500
+n_val = 1900
+n_test = 5900
