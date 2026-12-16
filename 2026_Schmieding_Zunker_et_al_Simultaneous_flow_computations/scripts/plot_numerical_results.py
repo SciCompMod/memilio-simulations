@@ -1049,7 +1049,7 @@ def plot_auxiliary_comparison(
         ax.text(0.05, 0.94, f"{model}, rates reused", transform=ax.transAxes, ha="left", va="top",
                 fontsize=7.6, fontweight="bold", color=color)
         if panel_index == 0:
-            ax.set_ylabel("runtime difference to flow [%]")
+            ax.set_ylabel("relative runtime difference to flow [%]")
         style_axis(ax)
         panel_label(ax, chr(ord("A") + panel_index))
 
@@ -1426,7 +1426,7 @@ def plot_implementation_performance(data_dir: Path, figure_dir: Path, preview_di
             color=PALETTE["blue"],
         )
 
-    ax_times.set_ylabel("runtime difference to flow [%]")
+    ax_times.set_ylabel("relative runtime difference to flow [%]")
     ax_rates.tick_params(labelleft=False)
 
     for panel_index, ax in enumerate([ax_runtime, ax_parameterization, ax_times, ax_rates]):
