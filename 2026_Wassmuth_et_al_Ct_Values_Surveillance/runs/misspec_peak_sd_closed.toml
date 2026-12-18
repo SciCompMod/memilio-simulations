@@ -1,0 +1,22 @@
+# misspec_peak_sd_closed: test-only pool of misspec_peak_sd (peak heights narrower than in the full model (SD 0.8, not Kissler's 1.16)). Written by scripts/tools/make_variant_documents.py.
+[run]
+name = "misspec_peak_sd_closed"
+model = "misspec_peak_sd"
+regime = "closed"
+prior = "broad"
+population = 100000
+
+[design]
+rate_lo = 100
+rate_hi = 3000
+periods = [1, 2, 3]
+
+[pool]
+runs = 6000
+seeds = [1]
+
+[analysis]
+n_train = 1
+n_val = 1
+n_test = 1
+first_window = 58

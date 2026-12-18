@@ -1,0 +1,3440 @@
+diff --git a/cpp/CMakeLists.txt b/cpp/CMakeLists.txt
+index d3245ac1..ae2d97c5 100644
+--- a/cpp/CMakeLists.txt
++++ b/cpp/CMakeLists.txt
+@@ -184,9 +184,20 @@ endif()
+ 
+ # add parts of the project
+ include(thirdparty/CMakeLists.txt)
++
++# Workaround for MSVC warning C4459 inside spdlog/fmt
++if (MSVC)
++    target_compile_options(spdlog PRIVATE /wd4459)
++    target_compile_options(spdlog INTERFACE /wd4459)
++endif()
+ add_subdirectory(memilio/ad)
+ add_subdirectory(memilio)
+ 
++if (MSVC)
++    target_compile_options(memilio PRIVATE /wd4459)
++endif()
++
++
+ if(MEMILIO_BUILD_MODELS)
+     add_subdirectory(models/abm)
+     add_subdirectory(models/d_abm)
+@@ -208,6 +219,7 @@ if(MEMILIO_BUILD_MODELS)
+     add_subdirectory(models/sde_sirs)
+     add_subdirectory(models/sde_seirvv)
+     add_subdirectory(models/graph_abm)
++    add_subdirectory(models/abm_surveillance)
+     add_subdirectory(models/smm)
+     add_subdirectory(models/hybrid)
+     add_subdirectory(models/ode_mseirs4)
+diff --git a/cpp/memilio/io/history.h b/cpp/memilio/io/history.h
+index 6abe2de1..c9384992 100644
+--- a/cpp/memilio/io/history.h
++++ b/cpp/memilio/io/history.h
+@@ -85,6 +85,11 @@ public:
+     {
+     }
+ 
++    History(Loggers... loggers)
++        : m_loggers(std::move(loggers)...)
++    {
++    }
++
+     /**
+      * @brief Logs new records according to the Writer and Loggers.
+      *
+diff --git a/cpp/memilio/io/io.h b/cpp/memilio/io/io.h
+index 79e91332..2cf26c57 100644
+--- a/cpp/memilio/io/io.h
++++ b/cpp/memilio/io/io.h
+@@ -567,6 +567,7 @@ IOResult<Tup> deserialize_tuple_element(IOObj& obj, Tag<Tup> tag, const IOResult
+         //end of recursion
+         //number of arguments in rs is the same as the size of the tuple
+         //no more elements to read, so finalize the object
++        (void)tag; // silence unused parameter warning, tag is only used for overload resolution
+         return mio::apply(
+             obj,
+             [](const Ts&... ts) {
+diff --git a/cpp/memilio/utils/custom_index_array.h b/cpp/memilio/utils/custom_index_array.h
+index cbf414ff..e1ab0006 100644
+--- a/cpp/memilio/utils/custom_index_array.h
++++ b/cpp/memilio/utils/custom_index_array.h
+@@ -38,6 +38,7 @@ size_t product(Index<Ts...> const& t)
+         return static_cast<size_t>(mio::get<I>(t)) * product<I + 1, Index, Ts...>(t);
+     }
+     else {
++        (void)t; // silence MSVC warning about unused parameter
+         return 1;
+     }
+ }
+diff --git a/cpp/models/abm/CMakeLists.txt b/cpp/models/abm/CMakeLists.txt
+index ae04b68b..33ce0147 100644
+--- a/cpp/models/abm/CMakeLists.txt
++++ b/cpp/models/abm/CMakeLists.txt
+@@ -14,6 +14,8 @@ add_library(abm
+     personal_rng.h
+     testing_strategy.cpp
+     testing_strategy.h
++    pcr_surveillance.cpp
++    pcr_surveillance.h
+     model.cpp
+     model.h
+     location_type.h
+diff --git a/cpp/models/abm/infection.cpp b/cpp/models/abm/infection.cpp
+index 0cd8e869..c057bd66 100644
+--- a/cpp/models/abm/infection.cpp
++++ b/cpp/models/abm/infection.cpp
+@@ -21,6 +21,8 @@
+ #include "abm/infection.h"
+ #include "abm/parameters.h"
+ #include "memilio/utils/compiler_diagnostics.h"
++#include <algorithm>
++#include <cmath>
+ #include <math.h>
+ 
+ namespace mio
+@@ -46,12 +48,137 @@ void Infection::initialize_viral_load(PersonalRandomNumberGenerator& rng, VirusV
+                             days(m_viral_load.peak / m_viral_load.incline - m_viral_load.peak / m_viral_load.decline);
+ }
+ 
++void Infection::draw_derived_infection_course(PersonalRandomNumberGenerator& rng, VirusVariant virus, AgeGroup age,
++                                              const Parameters& params, TimePoint init_date, InfectionState init_state,
++                                              ProtectionEvent latest_protection,
++                                              ScalarType relative_time_in_init_state)
++{
++    const auto& kinetics = params.get<ViralKineticsParameter>();
++    const auto& offset   = params.get<OnsetOffsetParameter>();
++
++    ScalarType high_viral_load_factor = 1;
++    if (latest_protection.type != ProtectionType::NoProtection) {
++        high_viral_load_factor -= params.get<HighViralLoadProtectionFactor>()[{latest_protection.type, age, virus}](
++            init_date.days() - latest_protection.time.days());
++    }
++
++    auto& uniform_dist            = UniformDistribution<ScalarType>::get_instance();
++    const ScalarType symptom_prob = params.get<SymptomsPerInfectedNoSymptoms>()[{m_virus_variant, age}];
++    const bool force_symptoms     = init_state == InfectionState::InfectedSymptoms ||
++                                init_state == InfectionState::InfectedSevere ||
++                                init_state == InfectionState::InfectedCritical;
++
++    // The course is drawn with infection at origin and shifted such that the Person is in init_state at init_date.
++    // A course that does not contain init_state is redrawn.
++    const auto origin          = TimePoint(0);
++    constexpr int max_attempts = 200;
++    for (int attempt = 0;; ++attempt) {
++        m_infection_course.clear();
++
++        const ScalarType t_peak = LogNormalDistribution<ScalarType>::get_instance()(
++            rng, std::log(kinetics.t_peak_median), kinetics.t_peak_log_sd);
++        ScalarType v_peak =
++            NormalDistribution<ScalarType>::get_instance()(rng, kinetics.v_peak_mean, kinetics.v_peak_sd) *
++            high_viral_load_factor;
++        const bool tail  = kinetics.tail_level > 0.0;
++        const auto fast_floor = tail ? kinetics.tail_level : kinetics.lod;
++        v_peak = std::max(std::min(std::max(v_peak, kinetics.v_peak_min), kinetics.v_peak_max), fast_floor + 0.1);
++
++        const bool symptomatic = force_symptoms || uniform_dist(rng) < symptom_prob;
++        const ScalarType clearance_median =
++            kinetics.clearance_median * (symptomatic ? 1.0 : kinetics.clearance_factor_asymptomatic);
++        const ScalarType clearance = LogNormalDistribution<ScalarType>::get_instance()(
++            rng, std::log(clearance_median), kinetics.clearance_log_sd);
++        // With a tail, the fast decline ends at tail_level and a slow decline reaches the limit of detection.
++        const ScalarType tail_duration =
++            tail ? LogNormalDistribution<ScalarType>::get_instance()(rng, std::log(kinetics.tail_duration_median),
++                                                                    kinetics.tail_duration_log_sd)
++                 : 0.0;
++
++        const ScalarType incline = v_peak / t_peak;
++        const ScalarType decline = -(v_peak - fast_floor) / clearance;
++        const ScalarType t_lod   = kinetics.lod / incline;
++        const ScalarType t_tail  = t_peak + clearance;
++        // With end_level below lod the tail runs on at its slope, so the curve ends later than at lod.
++        const ScalarType end_level = std::isnan(kinetics.end_level) ? kinetics.lod : kinetics.end_level;
++        const ScalarType t_end =
++            tail ? t_tail + tail_duration * (kinetics.tail_level - end_level) / (kinetics.tail_level - kinetics.lod)
++                 : t_peak + v_peak / std::abs(decline);
++        const ScalarType onset = std::max(
++            t_peak * LogNormalDistribution<ScalarType>::get_instance()(rng, std::log(offset.ratio), offset.log_sd),
++            0.5);
++
++        // Exposed until the limit of detection is crossed, InfectedSymptoms from onset on, and an asymptomatic
++        // Person recovers at the end of the curve, or at the start of its tail.
++        m_infection_course.push_back({origin, InfectionState::Exposed});
++        if (symptomatic) {
++            if (t_lod < onset) {
++                m_infection_course.push_back({origin + days(t_lod), InfectionState::InfectedNoSymptoms});
++            }
++            TimePoint current_time       = origin + days(onset);
++            InfectionState current_state = InfectionState::InfectedSymptoms;
++            m_infection_course.push_back({current_time, current_state});
++            while (current_state != InfectionState::Recovered && current_state != InfectionState::Dead) {
++                const StateTransition transition =
++                    get_forward_transition(rng, age, params, current_state, current_time, latest_protection);
++                current_time += transition.duration;
++                current_state = transition.to_state;
++                m_infection_course.push_back({current_time, current_state});
++            }
++        }
++        else {
++            m_infection_course.push_back({origin + days(t_lod), InfectionState::InfectedNoSymptoms});
++            m_infection_course.push_back({origin + days(tail ? t_tail : t_end), InfectionState::Recovered});
++        }
++
++        const auto it = std::find_if(m_infection_course.begin(), m_infection_course.end(), [init_state](const auto& e) {
++            return e.second == init_state;
++        });
++        if (it == m_infection_course.end()) {
++            if (attempt + 1 < max_attempts) {
++                continue;
++            }
++            log_error("Derived infection course: state {} is unreachable under the current parameters; seeding at "
++                      "infection age 0 instead.",
++                      static_cast<int>(init_state));
++        }
++
++        TimeSpan age_of_infection(0);
++        if (it != m_infection_course.end()) {
++            const TimeSpan interval_start = it->first - origin;
++            const auto next               = std::next(it);
++            const TimeSpan interval_end = (next != m_infection_course.end()) ? (next->first - origin) : interval_start;
++            const ScalarType relative =
++                (relative_time_in_init_state >= 0.0) ? relative_time_in_init_state : uniform_dist(rng);
++            age_of_infection =
++                interval_start + TimeSpan(static_cast<int>(relative * (interval_end - interval_start).seconds()));
++        }
++
++        const auto shift = (init_date - origin) - age_of_infection;
++        for (auto& entry : m_infection_course) {
++            entry.first = entry.first + shift;
++        }
++        m_viral_load.start_date = origin + shift;
++        m_viral_load.end_date   = m_viral_load.start_date + days(t_end);
++        m_viral_load.peak       = v_peak;
++        m_viral_load.incline    = incline;
++        m_viral_load.decline    = decline;
++        m_viral_load.tail_start   = tail ? t_tail : 0.0;
++        m_viral_load.tail_decline = tail ? -(kinetics.tail_level - kinetics.lod) / tail_duration : 0.0;
++        return;
++    }
++}
++
+ void Infection::initialize_viral_shed(PersonalRandomNumberGenerator& rng, VirusVariant virus, AgeGroup age,
+                                       const Parameters& params)
+ {
+     auto viral_shed_params = params.get<ViralShedParameters>()[{virus, age}];
+     m_log_norm_alpha       = viral_shed_params.viral_shed_alpha;
+     m_log_norm_beta        = viral_shed_params.viral_shed_beta;
++    m_post_peak_decay      = viral_shed_params.viral_shed_post_peak_decay;
++
++    m_transmission_follows_viral_load =
++        params.get<InfectionCourseModeParameter>() == InfectionCourseMode::DerivedFromViralLoad;
+ 
+     auto shedfactor_param          = params.get<ViralShedFactor>()[{virus, age}];
+     m_individual_viral_shed_factor = shedfactor_param.get(rng);
+@@ -66,10 +193,17 @@ Infection::Infection(PersonalRandomNumberGenerator& rng, VirusVariant virus, Age
+     assert(init_state != InfectionState::Susceptible &&
+            "Initializatin of an Infection must happen with an InfectionState that is not Suscpetible.");
+ 
+-    draw_infection_course_forward(rng, age, params, init_date, init_state, latest_protection);
+-    m_viral_load.start_date = draw_infection_course_backward(rng, age, params, init_date, init_state);
++    if (params.get<InfectionCourseModeParameter>() == InfectionCourseMode::DerivedFromViralLoad) {
++        const ScalarType relative_time = (init_state == InfectionState::Exposed) ? 0.0 : -1.0;
++        draw_derived_infection_course(rng, virus, age, params, init_date, init_state, latest_protection,
++                                      relative_time);
++    }
++    else {
++        draw_infection_course_forward(rng, age, params, init_date, init_state, latest_protection);
++        m_viral_load.start_date = draw_infection_course_backward(rng, age, params, init_date, init_state);
+ 
+-    initialize_viral_load(rng, virus, age, params, latest_protection);
++        initialize_viral_load(rng, virus, age, params, latest_protection);
++    }
+     initialize_viral_shed(rng, virus, age, params);
+ }
+ 
+@@ -84,6 +218,13 @@ Infection::Infection(PersonalRandomNumberGenerator& rng, VirusVariant virus, Age
+     assert(init_state != InfectionState::Susceptible &&
+            "Initializatin of an Infection must happen with an InfectionState that is not Suscpetible.");
+ 
++    if (params.get<InfectionCourseModeParameter>() == InfectionCourseMode::DerivedFromViralLoad) {
++        draw_derived_infection_course(rng, virus, age, params, init_date, init_state, latest_protection,
++                                      init_state_dist[{virus, age}].get(rng));
++        initialize_viral_shed(rng, virus, age, params);
++        return;
++    }
++
+     // Draw the first transition and time that the agent has already spent in that state
+     StateTransition first_transition =
+         get_forward_transition(rng, age, params, init_state, init_date, latest_protection);
+@@ -113,17 +254,42 @@ ScalarType Infection::get_viral_load(TimePoint t) const
+     if (time_from_start <= peak_time) {
+         return m_viral_load.incline * time_from_start;
+     }
+-    else {
+-        return m_viral_load.peak + m_viral_load.decline * (time_from_start - peak_time);
++    if (m_viral_load.tail_decline < 0.0 && time_from_start > m_viral_load.tail_start) {
++        return m_viral_load.peak + m_viral_load.decline * (m_viral_load.tail_start - peak_time) +
++               m_viral_load.tail_decline * (time_from_start - m_viral_load.tail_start);
++    }
++    return m_viral_load.peak + m_viral_load.decline * (time_from_start - peak_time);
++}
++
++bool Infection::is_shedding(TimePoint t) const
++{
++    if (m_transmission_follows_viral_load) {
++        return m_viral_load.start_date < t && t < m_viral_load.end_date &&
++               get_infection_state(t) != InfectionState::Dead;
+     }
++    return m_viral_load.start_date < t && get_infection_state(t) != InfectionState::Exposed;
++}
++
++TimePoint Infection::get_end_date() const
++{
++    return m_viral_load.end_date;
+ }
+ 
+ ScalarType Infection::get_viral_shed(TimePoint t) const
+ {
+-    if (m_viral_load.start_date >= t || get_infection_state(t) == InfectionState::Exposed) {
++    if (!is_shedding(t)) {
+         return 0;
+     }
+-    return m_individual_viral_shed_factor / (1 + exp(-(m_log_norm_alpha + m_log_norm_beta * get_viral_load(t))));
++    ScalarType shed =
++        m_individual_viral_shed_factor / (1 + exp(-(m_log_norm_alpha + m_log_norm_beta * get_viral_load(t))));
++    if (m_post_peak_decay > 0.0) {
++        const ScalarType peak_time      = m_viral_load.peak / m_viral_load.incline;
++        const ScalarType time_from_peak = (t - m_viral_load.start_date).days() - peak_time;
++        if (time_from_peak > 0.0) {
++            shed *= std::exp(-m_post_peak_decay * time_from_peak);
++        }
++    }
++    return shed;
+ }
+ 
+ VirusVariant Infection::get_virus_variant() const
+@@ -159,6 +325,16 @@ TimePoint Infection::get_start_date() const
+     return m_viral_load.start_date;
+ }
+ 
++const std::vector<std::pair<TimePoint, InfectionState>>& Infection::get_infection_course() const
++{
++    return m_infection_course;
++}
++
++const ViralLoad& Infection::get_viral_load_parameters() const
++{
++    return m_viral_load;
++}
++
+ StateTransition Infection::get_forward_transition(PersonalRandomNumberGenerator& rng, AgeGroup age,
+                                                   const Parameters& params, InfectionState current_state,
+                                                   TimePoint current_time, ProtectionEvent latest_protection) const
+diff --git a/cpp/models/abm/infection.h b/cpp/models/abm/infection.h
+index bf256310..90f8edfc 100644
+--- a/cpp/models/abm/infection.h
++++ b/cpp/models/abm/infection.h
+@@ -54,6 +54,8 @@ struct ViralLoad {
+     ScalarType peak; ///< Peak amplitude of the ViralLoad.
+     ScalarType incline; ///< Incline of the ViralLoad during incline phase in log_10 scale per day (always positive).
+     ScalarType decline; ///< Decline of the ViralLoad during decline phase in log_10 scale per day (always negative).
++    ScalarType tail_start   = 0.0; ///< Days from start_date to the slow tail of the decline.
++    ScalarType tail_decline = 0.0; ///< Decline during the tail in log_10 scale per day, 0 if there is no tail.
+ 
+     /// This method is used by the default serialization feature.
+     auto default_serialize()
+@@ -63,7 +65,9 @@ struct ViralLoad {
+             .add("end_date", end_date)
+             .add("peak", peak)
+             .add("incline", incline)
+-            .add("decline", decline);
++            .add("decline", decline)
++            .add("tail_start", tail_start)
++            .add("tail_decline", tail_decline);
+     }
+ };
+ 
+@@ -131,6 +135,28 @@ public:
+      */
+     ScalarType get_viral_shed(TimePoint t) const;
+ 
++    /**
++     * @brief Whether the Infection contributes to transmission at a TimePoint.
++     * Following the viral load curve, it sheds between start and end of the curve, otherwise from the end of the
++     * Exposed state on.
++     * @param[in] t TimePoint of the query.
++     */
++    bool is_shedding(TimePoint t) const;
++
++    /**
++     * @brief Whether transmission follows the viral load curve instead of the #InfectionState.
++     * This is the case if the infection course is derived from the viral load.
++     */
++    bool transmission_follows_viral_load() const
++    {
++        return m_transmission_follows_viral_load;
++    }
++
++    /**
++     * @brief Get the end date of the viral load curve.
++     */
++    TimePoint get_end_date() const;
++
+     /**
+      * @brief: Get VirusVariant.
+      * @return VirusVariant of the Infection.
+@@ -159,6 +185,16 @@ public:
+     */
+     TimePoint get_start_date() const;
+ 
++    /**
++     * @brief Get the infection course as pairs of the TimePoint a state is entered and the #InfectionState.
++     */
++    const std::vector<std::pair<TimePoint, InfectionState>>& get_infection_course() const;
++
++    /**
++     * @brief Get the parameters of the viral load curve.
++     */
++    const ViralLoad& get_viral_load_parameters() const;
++
+     /// This method is used by the default serialization feature.
+     auto default_serialize()
+     {
+@@ -169,6 +205,8 @@ public:
+             .add("log_norm_alpha", m_log_norm_alpha)
+             .add("log_norm_beta", m_log_norm_beta)
+             .add("individual_viral_shed_factor", m_individual_viral_shed_factor)
++            .add("post_peak_decay", m_post_peak_decay)
++            .add("transmission_follows_viral_load", m_transmission_follows_viral_load)
+             .add("detected", m_detected);
+     }
+ 
+@@ -222,6 +260,24 @@ private:
+     void initialize_viral_load(PersonalRandomNumberGenerator& rng, VirusVariant virus, AgeGroup age,
+                                const Parameters& params, ProtectionEvent latest_protection);
+ 
++    /**
++     * @brief Draw the viral load curve and the infection course derived from it.
++     * See InfectionCourseMode::DerivedFromViralLoad. Replaces draw_infection_course_forward,
++     * draw_infection_course_backward and initialize_viral_load.
++     * @param[inout] rng PersonalRandomNumberGenerator of the Person.
++     * @param[in] virus Virus type of the Infection.
++     * @param[in] age AgeGroup of the Person.
++     * @param[in] params Parameters of the Model.
++     * @param[in] init_date Date at which the Person is in init_state.
++     * @param[in] init_state #InfectionState the Person is in at init_date.
++     * @param[in] latest_protection Latest protection against Infection.
++     * @param[in] relative_time_in_init_state Relative time in [0, 1] already spent in init_state at init_date,
++     * drawn uniformly if negative.
++     */
++    void draw_derived_infection_course(PersonalRandomNumberGenerator& rng, VirusVariant virus, AgeGroup age,
++                                       const Parameters& params, TimePoint init_date, InfectionState init_state,
++                                       ProtectionEvent latest_protection, ScalarType relative_time_in_init_state);
++
+     /**
+      * @brief Initialize the viral shed parameters and individual factor for the infection.
+      * @param[inout] rng PersonalRandomNumberGenerator of the Person.
+@@ -302,6 +358,8 @@ private:
+     ScalarType m_log_norm_alpha,
+         m_log_norm_beta; ///< Parameters for the viral shed mapping, which is modelled through an invlogit function.
+     ScalarType m_individual_viral_shed_factor; ///< Individual viral shed factor.
++    ScalarType m_post_peak_decay; ///< Decay rate of the viral shed after the peak per day.
++    bool m_transmission_follows_viral_load; ///< Whether transmission follows the viral load curve.
+     bool m_detected; ///< Whether an Infection is detected or not.
+ };
+ 
+diff --git a/cpp/models/abm/model.cpp b/cpp/models/abm/model.cpp
+index a886edde..7349527a 100755
+--- a/cpp/models/abm/model.cpp
++++ b/cpp/models/abm/model.cpp
+@@ -86,6 +86,7 @@ void Model::evolve(TimePoint t, TimeSpan dt)
+     interaction(t, dt);
+     log_info("ABM Model mobility.");
+     perform_mobility(t, dt);
++    m_surveillance_testing.run(t, dt, *this);
+ }
+ 
+ void Model::interaction(TimePoint t, TimeSpan dt)
+diff --git a/cpp/models/abm/model.h b/cpp/models/abm/model.h
+index ee907793..68c43613 100644
+--- a/cpp/models/abm/model.h
++++ b/cpp/models/abm/model.h
+@@ -25,6 +25,7 @@
+ #include "abm/location_type.h"
+ #include "abm/mobility_data.h"
+ #include "abm/parameters.h"
++#include "abm/pcr_surveillance.h"
+ #include "abm/location.h"
+ #include "abm/person.h"
+ #include "abm/person_id.h"
+@@ -108,6 +109,7 @@ public:
+         , m_activeness_statuses(other.m_activeness_statuses)
+         , m_has_locations(other.m_has_locations)
+         , m_testing_strategy(other.m_testing_strategy)
++        , m_surveillance_testing(other.m_surveillance_testing)
+         , m_trip_list(other.m_trip_list)
+         , m_use_mobility_rules(other.m_use_mobility_rules)
+         , m_mobility_rules(other.m_mobility_rules)
+@@ -325,6 +327,20 @@ public:
+ 
+     const TestingStrategy& get_testing_strategy() const;
+ 
++    /**
++     * @brief Get the PcrSurveillance testing process.
++     * @return Reference to the budget-constrained PCR surveillance testing process.
++     */
++    PcrSurveillance& get_surveillance_testing()
++    {
++        return m_surveillance_testing;
++    }
++
++    const PcrSurveillance& get_surveillance_testing() const
++    {
++        return m_surveillance_testing;
++    }
++
+     /** 
+      * @brief The simulation parameters of the Model.
+      */
+@@ -693,6 +709,7 @@ protected:
+     std::bitset<size_t(LocationType::Count)>
+         m_has_locations; ///< Flags for each LocationType, set if a Location of that type exists.
+     TestingStrategy m_testing_strategy; ///< List of TestingScheme%s that are checked for testing.
++    PcrSurveillance m_surveillance_testing; ///< Budget-constrained PCR surveillance testing process.
+     TripList m_trip_list; ///< List of all Trip%s the Person%s do.
+     bool m_use_mobility_rules; ///< Whether mobility rules are considered.
+     std::vector<MobilityRuleType> m_mobility_rules; ///< Rules that govern the mobility between Location%s.
+diff --git a/cpp/models/abm/model_functions.cpp b/cpp/models/abm/model_functions.cpp
+index 75295905..d62ddfcb 100644
+--- a/cpp/models/abm/model_functions.cpp
++++ b/cpp/models/abm/model_functions.cpp
+@@ -119,7 +119,13 @@ void add_exposure_contribution(AirExposureRates& local_air_exposure, ContactExpo
+                        location.get_id().get());
+     }
+ 
+-    if (person.is_infected(t)) {
++    // Following the viral load curve, the Infection sheds according to the curve at the middle of the step.
++    const bool contributes_shed =
++        (!person.get_infections().empty() && person.get_infection().transmission_follows_viral_load())
++            ? person.get_infection().is_shedding(t + dt / 2)
++            : person.is_infected(t);
++
++    if (contributes_shed) {
+         auto& infection = person.get_infection();
+         auto virus      = infection.get_virus_variant();
+         auto age        = person.get_age();
+diff --git a/cpp/models/abm/parameters.h b/cpp/models/abm/parameters.h
+index 1933d367..3d1d95ec 100644
+--- a/cpp/models/abm/parameters.h
++++ b/cpp/models/abm/parameters.h
+@@ -297,6 +297,122 @@ struct ViralLoadDistributionsParameters {
+     }
+ };
+ 
++/**
++ * @brief How the infection course of a Person is drawn.
++ * Sojourn: the sojourn times are drawn first and the viral load curve is fitted to them.
++ * DerivedFromViralLoad: the viral load curve is drawn first from ViralKinetics. The Person is Exposed until the
++ * curve crosses the limit of detection, symptom onset follows OnsetOffset and transmission follows the curve.
++ */
++enum class InfectionCourseMode : int
++{
++    Sojourn              = 0,
++    DerivedFromViralLoad = 1,
++};
++
++struct InfectionCourseModeParameter {
++    using Type = InfectionCourseMode;
++    static Type get_default(AgeGroup /*size*/)
++    {
++        return InfectionCourseMode::Sojourn;
++    }
++    static std::string name()
++    {
++        return "InfectionCourseMode";
++    }
++};
++
++/**
++ * @brief Viral load curve under InfectionCourseMode::DerivedFromViralLoad.
++ * Time from infection to peak ~ LogNormal(log t_peak_median, t_peak_log_sd), peak in log10 copies/ml
++ * ~ Normal(v_peak_mean, v_peak_sd) clipped to [v_peak_min, v_peak_max], time from peak to the limit of detection
++ * ~ LogNormal(log clearance_median, clearance_log_sd), with clearance_median scaled by
++ * clearance_factor_asymptomatic for asymptomatic Person%s.
++ * With tail_level > 0 the clearance time ends at tail_level instead, and a slow decline follows to the limit of
++ * detection over LogNormal(log tail_duration_median, tail_duration_log_sd) days.
++ */
++struct ViralKinetics {
++    ScalarType t_peak_median                 = 5.5; ///< Median time from infection to peak in days.
++    ScalarType t_peak_log_sd                 = 0.35; ///< Log standard deviation of the time to peak.
++    ScalarType v_peak_mean                   = 7.6; ///< Mean peak viral load in log10 copies/ml.
++    ScalarType v_peak_sd                     = 0.8; ///< Standard deviation of the peak viral load.
++    ScalarType v_peak_min                    = 5.0; ///< Lower bound of the peak viral load.
++    ScalarType v_peak_max                    = 10.0; ///< Upper bound of the peak viral load.
++    ScalarType clearance_median              = 10.9; ///< Median time from peak to the limit of detection in days.
++    ScalarType clearance_log_sd              = 0.30; ///< Log standard deviation of the clearance time.
++    ScalarType clearance_factor_asymptomatic = 0.72; ///< Factor on the clearance time if asymptomatic.
++    /// Viral load in log10 copies/ml at which the curve ends and, on the way up, the Person stops being Exposed.
++    /// What a test can still see is the assay's business, see PcrAssayParameters.
++    ScalarType lod                           = 2.66;
++    ScalarType tail_level                    = 0.0; ///< Viral load at which the tail starts, 0 for no tail.
++    /// Viral load at which the curve ends; NaN ends it at lod. Below lod the tail keeps its slope, so test
++    /// positivity fades through the assay's copy sampling instead of stopping at the end of the curve.
++    ScalarType end_level = std::numeric_limits<ScalarType>::quiet_NaN();
++    ScalarType tail_duration_median          = 7.0; ///< Median duration of the tail in days.
++    ScalarType tail_duration_log_sd          = 0.8; ///< Log standard deviation of the tail duration.
++
++    /// This method is used by the default serialization feature.
++    auto default_serialize()
++    {
++        return Members("ViralKinetics")
++            .add("t_peak_median", t_peak_median)
++            .add("t_peak_log_sd", t_peak_log_sd)
++            .add("v_peak_mean", v_peak_mean)
++            .add("v_peak_sd", v_peak_sd)
++            .add("v_peak_min", v_peak_min)
++            .add("v_peak_max", v_peak_max)
++            .add("clearance_median", clearance_median)
++            .add("clearance_log_sd", clearance_log_sd)
++            .add("clearance_factor_asymptomatic", clearance_factor_asymptomatic)
++            .add("lod", lod)
++            .add("tail_level", tail_level)
++            .add("end_level", end_level)
++            .add("tail_duration_median", tail_duration_median)
++            .add("tail_duration_log_sd", tail_duration_log_sd);
++    }
++};
++
++struct ViralKineticsParameter {
++    using Type = ViralKinetics;
++    static Type get_default(AgeGroup /*size*/)
++    {
++        return ViralKinetics{};
++    }
++    static std::string name()
++    {
++        return "ViralKinetics";
++    }
++};
++
++/**
++ * @brief Symptom onset under InfectionCourseMode::DerivedFromViralLoad: the time of the viral peak times
++ * LogNormal(log ratio, log_sd), at least half a day after infection.
++ *
++ * Multiplicative, so that the incubation period is log-normal as it is reported and a Person whose course runs slow
++ * has both a later peak and a later onset. A ratio below 1 puts symptom onset before the peak.
++ */
++struct OnsetOffset {
++    ScalarType ratio  = 1.0; ///< Symptom onset as a multiple of the time to the viral peak.
++    ScalarType log_sd = 0.2; ///< Log standard deviation of that multiple.
++
++    /// This method is used by the default serialization feature.
++    auto default_serialize()
++    {
++        return Members("OnsetOffset").add("ratio", ratio).add("log_sd", log_sd);
++    }
++};
++
++struct OnsetOffsetParameter {
++    using Type = OnsetOffset;
++    static Type get_default(AgeGroup /*size*/)
++    {
++        return OnsetOffset{};
++    }
++    static std::string name()
++    {
++        return "OnsetOffset";
++    }
++};
++
+ struct ViralLoadDistributions {
+     using Type = CustomIndexArray<ViralLoadDistributionsParameters, VirusVariant, AgeGroup>;
+     static Type get_default(AgeGroup size)
+@@ -321,13 +437,15 @@ struct ViralLoadDistributions {
+ struct ViralShedTuple {
+     ScalarType viral_shed_alpha;
+     ScalarType viral_shed_beta;
++    ScalarType viral_shed_post_peak_decay = 0.0; ///< Decay rate of the viral shed after the peak per day.
+ 
+     /// This method is used by the default serialization feature.
+     auto default_serialize()
+     {
+         return Members("ViralShedTuple")
+             .add("viral_shed_alpha", viral_shed_alpha)
+-            .add("viral_shed_beta", viral_shed_beta);
++            .add("viral_shed_beta", viral_shed_beta)
++            .add("viral_shed_post_peak_decay", viral_shed_post_peak_decay);
+     }
+ };
+ 
+@@ -702,6 +820,7 @@ using ParametersBase =
+                  TimeInfectedSevereToRecovered, TimeInfectedSevereToDead, TimeInfectedCriticalToDead,
+                  TimeInfectedCriticalToRecovered, SymptomsPerInfectedNoSymptoms, SeverePerInfectedSymptoms,
+                  CriticalPerInfectedSevere, DeathsPerInfectedSevere, DeathsPerInfectedCritical, ViralLoadDistributions,
++                 InfectionCourseModeParameter, ViralKineticsParameter, OnsetOffsetParameter,
+                  ViralShedParameters, ViralShedFactor, InfectionRateFromViralShed, MaskProtection,
+                  AerosolTransmissionRates, LockdownDate, QuarantineDuration, QuarantineEffectiveness, SocialEventRate,
+                  BasicShoppingRate, WorkRatio, SchoolRatio, GotoWorkTimeMinimum, GotoWorkTimeMaximum,
+diff --git a/cpp/models/abm/pcr_surveillance.cpp b/cpp/models/abm/pcr_surveillance.cpp
+new file mode 100644
+index 00000000..2de2240c
+--- /dev/null
++++ b/cpp/models/abm/pcr_surveillance.cpp
+@@ -0,0 +1,183 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm/pcr_surveillance.h"
++#include "abm/model.h"
++#include "abm/test_type.h"
++#include "memilio/utils/random_number_generator.h"
++#include "memilio/utils/logging.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <utility>
++
++namespace mio
++{
++namespace abm
++{
++
++void PcrSurveillance::run(TimePoint t, TimeSpan /*dt*/, Model& model)
++{
++    const bool surveillance_on = m_budget.event_budget_fraction > 0.0;
++    const bool diagnostic_on   = m_p_careseek > 0.0 || m_budget.background_careseek_prob > 0.0;
++    if (!surveillance_on && !diagnostic_on) {
++        return;
++    }
++
++    resolve_pending(t, model);
++
++    if (t.hour_of_day() != m_budget.test_hour) {
++        return;
++    }
++    if (diagnostic_on) {
++        run_diagnostic(t, model);
++    }
++    if (surveillance_on) {
++        const int period = std::max(1, m_budget.test_period_days);
++        const int day    = static_cast<int>(std::floor(t.days()));
++        if (day % period == 0) {
++            run_surveillance(t, model);
++        }
++    }
++}
++
++void PcrSurveillance::resolve_pending(TimePoint t, Model& model)
++{
++    m_resolved_records.clear();
++    // Due records are resolved in their order; the others move up, so the pass is linear.
++    auto keep = m_pending.begin();
++    for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
++        if (it->report_time <= t) {
++            Person& person = model.get_person(it->person_id);
++            auto rng       = PersonalRandomNumberGenerator(model.get_rng(), person);
++            if (it->positive) {
++                // A positive result during an isolation does not restart it.
++                if (!person.is_in_quarantine(t, model.parameters)) {
++                    person.start_isolation(rng, t);
++                }
++                // A false positive of a Person without a current Infection has nothing to mark as detected.
++                if (it->source == TestSource::Diagnostic && person.is_infected(t)) {
++                    person.get_infection().set_detected();
++                }
++            }
++            person.add_test_result(t, TestType::PCR, it->positive);
++            m_resolved_records.push_back(*it);
++        }
++        else {
++            if (keep != it) {
++                *keep = std::move(*it);
++            }
++            ++keep;
++        }
++    }
++    m_pending.erase(keep, m_pending.end());
++}
++
++void PcrSurveillance::run_surveillance(TimePoint t, Model& model)
++{
++    // Isolated Person%s stay in the sampling frame, excluding them would bias the prevalence downwards.
++    std::vector<PersonId> frame;
++    for (auto& person : model.get_persons()) {
++        if (person.get_infection_state(t) == InfectionState::Dead ||
++            !is_eligible_for_test(person.get_id(), t)) {
++            continue;
++        }
++        frame.push_back(person.get_id());
++    }
++
++    const auto population_size = model.get_persons().size();
++    const auto n_sample =
++        static_cast<size_t>(std::llround(static_cast<double>(population_size) * m_budget.event_budget_fraction));
++
++    std::shuffle(frame.begin(), frame.end(), mio::thread_local_rng());
++    const size_t n_take = std::min(n_sample, frame.size());
++    if (n_take < n_sample && !m_warned_budget_exceeds_frame) {
++        m_warned_budget_exceeds_frame = true;
++        log_warning("PcrSurveillance: survey budget of {} exceeds the eligible frame of {} at day "
++                    "{}; only {} tests were taken and the sample is no longer random with respect "
++                    "to recent test history. Lower event_budget_fraction or min_retest_gap.",
++                    n_sample, frame.size(), static_cast<int>(t.days()), n_take);
++    }
++    for (size_t i = 0; i < n_take; ++i) {
++        test_person(frame[i], t, model, TestSource::Survey);
++    }
++}
++
++void PcrSurveillance::run_diagnostic(TimePoint t, Model& model)
++{
++    const ScalarType p_careseek = std::min(1.0, m_p_careseek);
++    for (auto& person : model.get_persons()) {
++        if (person.is_in_quarantine(t, model.parameters) ||
++            person.get_infection_state(t) != InfectionState::InfectedSymptoms ||
++            !is_eligible_for_test(person.get_id(), t)) {
++            continue;
++        }
++        if (m_budget.diagnostic_once_per_episode && person.get_infection().is_detected()) {
++            continue;
++        }
++        auto rng = PersonalRandomNumberGenerator(model.get_rng(), person);
++        if (UniformDistribution<ScalarType>::get_instance()(rng) < p_careseek) {
++            test_person(person.get_id(), t, model, TestSource::Diagnostic);
++        }
++    }
++
++    if (m_budget.background_careseek_prob <= 0.0) {
++        return;
++    }
++    // Person%s without symptoms of this disease seek tests as well.
++    for (auto& person : model.get_persons()) {
++        if (person.is_in_quarantine(t, model.parameters) ||
++            person.get_infection_state(t) == InfectionState::InfectedSymptoms ||
++            person.get_infection_state(t) == InfectionState::Dead ||
++            !is_eligible_for_test(person.get_id(), t)) {
++            continue;
++        }
++        auto rng = PersonalRandomNumberGenerator(model.get_rng(), person);
++        if (UniformDistribution<ScalarType>::get_instance()(rng) < m_budget.background_careseek_prob) {
++            test_person(person.get_id(), t, model, TestSource::Diagnostic);
++        }
++    }
++}
++
++void PcrSurveillance::test_person(PersonId id, TimePoint t, Model& model, TestSource source)
++{
++    Person& person      = model.get_person(id);
++    auto rng            = PersonalRandomNumberGenerator(model.get_rng(), person);
++    auto [positive, ct] = person.get_tested_pcr(rng, t, m_assay);
++    const TimePoint report_time = t + m_budget.reporting_delay;
++    const ScalarType infection_age = person.get_infection_state(t) == InfectionState::Susceptible
++                                         ? std::numeric_limits<ScalarType>::quiet_NaN()
++                                         : (t - person.get_infection().get_start_date()).days();
++    m_pending.push_back(PcrTestRecord{id, person.get_age(), person.get_location_type(), t, report_time, ct,
++                                      positive, source, person.get_infection_state(t), infection_age});
++    m_last_test[id.get()] = LastTest{t, report_time};
++}
++
++bool PcrSurveillance::is_eligible_for_test(PersonId id, TimePoint t) const
++{
++    auto it = m_last_test.find(id.get());
++    if (it == m_last_test.end()) {
++        return true;
++    }
++    return t >= it->second.report_time && (t - it->second.test_time) >= m_budget.min_retest_gap;
++}
++
++} // namespace abm
++} // namespace mio
+diff --git a/cpp/models/abm/pcr_surveillance.h b/cpp/models/abm/pcr_surveillance.h
+new file mode 100644
+index 00000000..b7f1df04
+--- /dev/null
++++ b/cpp/models/abm/pcr_surveillance.h
+@@ -0,0 +1,184 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#ifndef MIO_ABM_PCR_SURVEILLANCE_H
++#define MIO_ABM_PCR_SURVEILLANCE_H
++
++#include "abm/infection_state.h"
++#include "abm/location_type.h"
++#include "abm/person_id.h"
++#include "abm/time.h"
++#include "memilio/config.h"
++#include "memilio/epidemiology/age_group.h"
++
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++namespace mio
++{
++namespace abm
++{
++
++class Model;
++
++/**
++ * @brief Parameters of the PCR test of a Person.
++ * While the viral load curve of the Person runs, the Ct value is a - b * V(t) + Normal(0, sigma) with the log10 viral
++ * load V(t), and the test is positive if the sample is adequate and the Ct value is below the cutoff. Otherwise the
++ * sample is contaminated with probability 1 - specificity, with Ct value ~ Normal(contam_mean, contam_sd), and
++ * positive under the same cutoff.
++ *
++ * With copies_at_cutoff > 0 the limit of detection is a counting process instead of a threshold: the swab collects
++ * Normal(0, swab_log_sd) log10 more or less material, the reaction receives Poisson(copies_at_cutoff * 2^(cutoff -
++ * Ct)) copies, and those set the reported Ct, one doubling per Ct. Fewer than copies_at_cutoff of them read above
++ * the cutoff and are reported negative, so two samples of the same Person near the cutoff can disagree.
++ */
++struct PcrAssayParameters {
++    ScalarType a               = 49.593; ///< Intercept of the Ct value.
++    ScalarType b               = 3.6097; ///< Slope of the Ct value per log10 viral load.
++    ScalarType sigma           = 1.0; ///< Standard deviation of the measurement noise.
++    ScalarType cutoff          = 40.0; ///< Tests with a Ct value below the cutoff are positive.
++    ScalarType specificity     = 0.999; ///< Probability that a sample without virus is not contaminated.
++    ScalarType contam_mean     = 37.0; ///< Mean Ct value of a contaminated sample.
++    ScalarType contam_sd       = 1.5; ///< Standard deviation of the Ct value of a contaminated sample.
++    ScalarType sample_adequacy = 0.95; ///< Probability that a sample with virus is adequate.
++    ScalarType swab_log_sd     = 0.0; ///< Standard deviation of the material a swab collects, in log10.
++    ScalarType copies_at_cutoff = 0.0; ///< Expected template copies at the cutoff, 0 for a deterministic cutoff.
++};
++
++/**
++ * @brief Testing process that produced a result.
++ */
++enum class TestSource : std::uint32_t
++{
++    Survey     = 0, ///< Random sample of the population.
++    Diagnostic = 1, ///< Care-seeking Person%s.
++};
++
++/**
++ * @brief Design of the PCR surveillance.
++ */
++struct TestingBudget {
++    ScalarType event_budget_fraction = 0.0; ///< Fraction of the population sampled per survey, 0 disables it.
++    int test_period_days             = 1; ///< Days between two surveys.
++    int test_hour                    = 8; ///< Hour of the day at which tests are taken.
++    TimeSpan reporting_delay         = days(1); ///< Time from taking a sample to reporting its result.
++    TimeSpan min_retest_gap          = days(2); ///< Minimum time between two tests of the same Person.
++    /// Whether a Person stops seeking diagnostic tests after a positive diagnostic test of the same Infection.
++    bool diagnostic_once_per_episode = true;
++    /// Per-day probability that a Person who is not InfectedSymptoms seeks a diagnostic test anyway.
++    ScalarType background_careseek_prob = 0.0;
++};
++
++/**
++ * @brief One resolved PCR test.
++ */
++struct PcrTestRecord {
++    PersonId person_id;
++    AgeGroup age;
++    LocationType location_type; ///< LocationType of the Person when the sample is taken.
++    TimePoint test_time; ///< TimePoint the sample is taken.
++    TimePoint report_time; ///< TimePoint the result is reported.
++    ScalarType ct_value; ///< Ct value, NaN if no virus is in the sample.
++    bool positive;
++    TestSource source;
++    InfectionState infection_state; ///< #InfectionState of the Person when the sample is taken.
++    ScalarType infection_age; ///< Days since the Person's latest infection began, NaN if never infected.
++};
++
++/**
++ * @brief Two PCR testing processes with delayed reporting.
++ * Survey: every test_period_days days, a random sample of the Person%s is tested.
++ * Diagnostic: every day, symptomatic Person%s who are not isolated seek a test with a per-day probability.
++ * A positive result starts the isolation of the Person once it is reported.
++ */
++class PcrSurveillance
++{
++public:
++    PcrSurveillance() = default;
++
++    /**
++     * @brief Set the design, the assay and the per-day probability of symptomatic Person%s to seek a test.
++     */
++    void configure(const TestingBudget& budget, const PcrAssayParameters& assay, ScalarType p_careseek)
++    {
++        m_budget     = budget;
++        m_assay      = assay;
++        m_p_careseek = p_careseek;
++    }
++
++    const TestingBudget& get_budget() const
++    {
++        return m_budget;
++    }
++
++    const PcrAssayParameters& get_assay_parameters() const
++    {
++        return m_assay;
++    }
++
++    /**
++     * @brief Advance the testing processes by one step of the Model.
++     */
++    void run(TimePoint t, TimeSpan dt, Model& model);
++
++    /**
++     * @brief Get the PcrTestRecord%s resolved by the most recent call to run().
++     */
++    const std::vector<PcrTestRecord>& get_resolved_records() const
++    {
++        return m_resolved_records;
++    }
++
++    /**
++     * @brief Clear the resolved records, e.g. before a Simulation is advanced again, so they are not logged twice.
++     */
++    void clear_resolved_records()
++    {
++        m_resolved_records.clear();
++    }
++
++private:
++    /// @brief Time of the most recent test of a Person and of its report.
++    struct LastTest {
++        TimePoint test_time;
++        TimePoint report_time;
++    };
++
++    void resolve_pending(TimePoint t, Model& model);
++    void run_surveillance(TimePoint t, Model& model);
++    void run_diagnostic(TimePoint t, Model& model);
++    void test_person(PersonId id, TimePoint t, Model& model, TestSource source);
++    /// @brief Whether no result of the Person is pending and the last test is at least min_retest_gap ago.
++    bool is_eligible_for_test(PersonId id, TimePoint t) const;
++
++    TestingBudget m_budget{};
++    PcrAssayParameters m_assay{};
++    ScalarType m_p_careseek = 0.0; ///< Per-day probability that a symptomatic Person seeks a test.
++    std::vector<PcrTestRecord> m_pending; ///< Tests taken but not yet reported.
++    std::vector<PcrTestRecord> m_resolved_records; ///< Results resolved by the most recent run().
++    std::unordered_map<std::uint64_t, LastTest> m_last_test; ///< Most recent test per PersonId.
++    bool m_warned_budget_exceeds_frame = false;
++};
++
++} // namespace abm
++} // namespace mio
++
++#endif // MIO_ABM_PCR_SURVEILLANCE_H
+diff --git a/cpp/models/abm/person.cpp b/cpp/models/abm/person.cpp
+index 19a66aec..787ea369 100755
+--- a/cpp/models/abm/person.cpp
++++ b/cpp/models/abm/person.cpp
+@@ -17,6 +17,7 @@
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
++#include <cmath>
+ #include "abm/person.h"
+ #include "abm/location_type.h"
+ #include "abm/mask_type.h"
+@@ -196,6 +197,60 @@ bool Person::get_tested(PersonalRandomNumberGenerator& rng, TimePoint t, const T
+     }
+ }
+ 
++void Person::start_isolation(PersonalRandomNumberGenerator& rng, TimePoint t)
++{
++    if (is_compliant(rng, InterventionType::Isolation)) {
++        m_home_isolation_start = t;
++    }
++}
++
++std::pair<bool, ScalarType> Person::get_tested_pcr(PersonalRandomNumberGenerator& rng, TimePoint t,
++                                                    const PcrAssayParameters& params) const
++{
++    // The Ct value is read off the viral load curve while it runs, also after recovery. Afterwards the Person is
++    // tested like an uninfected Person, including false positives.
++    const bool on_curve = !m_infections.empty() &&
++                          m_infections.back().get_infection_state(t) != InfectionState::Susceptible &&
++                          t <= m_infections.back().get_end_date();
++    if (on_curve) {
++        const ScalarType noise = NormalDistribution<double>::get_instance()(rng, 0.0, params.sigma);
++        ScalarType ct_value    = params.a - params.b * get_infection().get_viral_load(t) + noise;
++        const bool adequate    = UniformDistribution<ScalarType>::get_instance()(rng) < params.sample_adequacy;
++        if (params.copies_at_cutoff <= 0.0) {
++            return {adequate && ct_value < params.cutoff, ct_value};
++        }
++        // How much material this swab collected, and hence how many copies reach the reaction.
++        ScalarType ct_sampled = params.a - params.b * get_infection().get_viral_load(t);
++        if (params.swab_log_sd > 0.0) {
++            ct_sampled += params.b * NormalDistribution<double>::get_instance()(rng, 0.0, params.swab_log_sd);
++        }
++        // One cycle is a factor of 10^(1/b) in template, the standard curve's own amplification (b = 3.32
++        // would be perfect doubling).
++        const ScalarType copies_mean = params.copies_at_cutoff * std::pow(10.0, (params.cutoff - ct_sampled) / params.b);
++        // The copies set the Ct and the machine's noise goes on top. Counting only
++        // matters while there are few of them: a Poisson mean of 10^9 is both pointless and beyond the draw.
++        constexpr ScalarType counting_matters = 1e4;
++        if (copies_mean > counting_matters) {
++            ct_value = ct_sampled + noise;
++        }
++        else {
++            const int copies = PoissonDistribution<int>::get_instance()(rng, copies_mean);
++            if (copies < 1) {
++                return {false, std::numeric_limits<ScalarType>::quiet_NaN()};
++            }
++            ct_value = params.cutoff - params.b * std::log10(copies / params.copies_at_cutoff) + noise;
++        }
++        return {adequate && ct_value < params.cutoff, ct_value};
++    }
++    const bool contaminated = UniformDistribution<ScalarType>::get_instance()(rng) >= params.specificity;
++    if (contaminated) {
++        const ScalarType ct_value =
++            NormalDistribution<double>::get_instance()(rng, params.contam_mean, params.contam_sd);
++        return {ct_value < params.cutoff, ct_value};
++    }
++    return {false, std::numeric_limits<ScalarType>::quiet_NaN()};
++}
++
+ PersonId Person::get_id() const
+ {
+     return m_person_id;
+diff --git a/cpp/models/abm/person.h b/cpp/models/abm/person.h
+index e1cea602..0e2d8430 100755
+--- a/cpp/models/abm/person.h
++++ b/cpp/models/abm/person.h
+@@ -25,6 +25,7 @@
+ #include "abm/location_id.h"
+ #include "abm/location_type.h"
+ #include "abm/parameters.h"
++#include "abm/pcr_surveillance.h"
+ #include "abm/person_id.h"
+ #include "abm/personal_rng.h"
+ #include "memilio/io/default_serialize.h"
+@@ -37,6 +38,7 @@
+ #include "memilio/epidemiology/age_group.h"
+ #include "memilio/utils/random_number_generator.h"
+ #include <cstdint>
++#include <utility>
+ 
+ namespace mio
+ {
+@@ -77,6 +79,14 @@ public:
+     Infection& get_infection();
+     const Infection& get_infection() const;
+ 
++    /**
++     * @brief Get all Infection%s of the Person.
++     */
++    const std::vector<Infection>& get_infections() const
++    {
++        return m_infections;
++    }
++
+     /**
+      * @brief Get all vaccinations of the Person.
+      * @return A vector with all vaccinations.
+@@ -266,6 +276,13 @@ public:
+      */
+     void remove_quarantine();
+ 
++    /**
++     * @brief Start the isolation of the Person if they comply with InterventionType::Isolation.
++     * @param[inout] rng PersonalRandomNumberGenerator of the Person.
++     * @param[in] t TimePoint the isolation starts.
++     */
++    void start_isolation(PersonalRandomNumberGenerator& rng, TimePoint t);
++
+     /**
+      * @brief Simulates a viral test and returns the test result of the Person.
+      * If the test is positive, the Person has to quarantine.
+@@ -277,6 +294,17 @@ public:
+      */
+     bool get_tested(PersonalRandomNumberGenerator& rng, TimePoint t, const TestParameters& params);
+ 
++    /**
++     * @brief Simulate a PCR test of the Person, see PcrAssayParameters.
++     * Unlike get_tested, neither the isolation nor the TestResult are changed.
++     * @param[inout] rng PersonalRandomNumberGenerator of the Person.
++     * @param[in] t TimePoint the sample is taken.
++     * @param[in] params Parameters of the PCR assay.
++     * @return Whether the test is positive and the Ct value, NaN if no virus is in the sample.
++     */
++    std::pair<bool, ScalarType> get_tested_pcr(PersonalRandomNumberGenerator& rng, TimePoint t,
++                                               const PcrAssayParameters& params) const;
++
+     /**
+      * @brief Get the PersonId of the Person.
+      * @return The PersonId.
+diff --git a/cpp/models/abm_surveillance/CMakeLists.txt b/cpp/models/abm_surveillance/CMakeLists.txt
+new file mode 100644
+index 00000000..1b2f94ee
+--- /dev/null
++++ b/cpp/models/abm_surveillance/CMakeLists.txt
+@@ -0,0 +1,14 @@
++add_library(abm_surveillance
++    forward_pass.cpp
++    forward_pass.h
++    population.cpp
++    population.h
++    surveillance_parameters.cpp
++    surveillance_parameters.h
++)
++target_link_libraries(abm_surveillance PUBLIC memilio abm)
++target_include_directories(abm_surveillance PUBLIC
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
++    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
++)
++target_compile_options(abm_surveillance PRIVATE ${MEMILIO_CXX_FLAGS_ENABLE_WARNING_ERRORS})
+diff --git a/cpp/models/abm_surveillance/forward_pass.cpp b/cpp/models/abm_surveillance/forward_pass.cpp
+new file mode 100644
+index 00000000..9a5f7cb3
+--- /dev/null
++++ b/cpp/models/abm_surveillance/forward_pass.cpp
+@@ -0,0 +1,300 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm_surveillance/forward_pass.h"
++#include "abm_surveillance/surveillance_parameters.h"
++#include "abm/simulation.h"
++#include "memilio/io/history.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++namespace
++{
++/**
++ * @brief Logs the PcrTestRecord%s resolved in a step, if any.
++ */
++struct LogSurveillanceRecords {
++    using Type = std::vector<mio::abm::PcrTestRecord>;
++
++    static bool should_log(const mio::abm::Simulation<>& sim)
++    {
++        return !sim.get_model().get_surveillance_testing().get_resolved_records().empty();
++    }
++
++    static Type log(const mio::abm::Simulation<>& sim)
++    {
++        return sim.get_model().get_surveillance_testing().get_resolved_records();
++    }
++};
++
++/**
++ * @brief Infect a Poisson distributed number of randomly chosen susceptible Person%s.
++ */
++void seed_importations(mio::abm::Model& model, mio::abm::TimePoint t, ScalarType import_rate_per_day)
++{
++    if (import_rate_per_day <= 0.0) {
++        return;
++    }
++    const int n_import = mio::PoissonDistribution<int>::get_instance()(mio::thread_local_rng(), import_rate_per_day);
++    if (n_import <= 0) {
++        return;
++    }
++    std::vector<mio::abm::PersonId> susceptible;
++    for (auto& person : model.get_persons()) {
++        if (person.get_infection_state(t) == mio::abm::InfectionState::Susceptible) {
++            susceptible.push_back(person.get_id());
++        }
++    }
++    std::shuffle(susceptible.begin(), susceptible.end(), mio::thread_local_rng());
++    const size_t n_take = std::min(static_cast<size_t>(n_import), susceptible.size());
++    for (size_t i = 0; i < n_take; ++i) {
++        auto& person = model.get_person(susceptible[i]);
++        auto rng     = mio::abm::PersonalRandomNumberGenerator(model.get_rng(), person);
++        person.add_new_infection(mio::abm::Infection(rng, mio::abm::VirusVariant::Wildtype, person.get_age(),
++                                                     model.parameters, t, mio::abm::InfectionState::Exposed));
++    }
++}
++} // namespace
++
++std::map<std::string, Eigen::MatrixXd> forward_pass(const Population& population,
++                                                    const std::map<std::string, ScalarType>& params,
++                                                    const mio::abm::TestingBudget& design, bool return_compartments,
++                                                    int sim_days, ScalarType initial_exposed_frac,
++                                                    ScalarType import_rate_per_day, std::uint64_t seed,
++                                                    int import_until_day)
++{
++    if (sim_days <= 0) {
++        throw std::invalid_argument("sim_days must be positive");
++    }
++    if (initial_exposed_frac < 0.0 || initial_exposed_frac > 1.0) {
++        throw std::invalid_argument("initial_exposed_frac must be in [0, 1]");
++    }
++    if (import_rate_per_day < 0.0) {
++        throw std::invalid_argument("import_rate_per_day must be non-negative");
++    }
++    if (design.test_hour < 0 || design.test_hour > 23) {
++        throw std::invalid_argument("test_hour must be in [0, 23]");
++    }
++
++    // A nonzero seed makes the whole run a function of it: the thread's generator drives the initial
++    // exposures, the importations and the survey sample, and the model's own generator is seeded from it.
++    if (seed != 0) {
++        mio::thread_local_rng().seed({static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32), 0x6374u,
++                                      0x7375u, 0x7276u, 0x6579u});
++        mio::thread_local_rng().set_counter(mio::Counter<uint64_t>(0));
++    }
++    auto model = population.model;
++    std::vector<uint32_t> seeds(6);
++    for (auto& model_seed : seeds) {
++        model_seed = static_cast<uint32_t>(mio::thread_local_rng()());
++    }
++    model.reset_rng(seeds);
++    const auto settings = apply_parameters(model, params, population.isolation);
++    model.get_surveillance_testing().configure(design, settings.assay, settings.care_seeking_prob);
++
++    const auto t0 = mio::abm::TimePoint(0);
++    const std::vector<ScalarType> exposed_distribution{1.0 - initial_exposed_frac, initial_exposed_frac};
++    for (auto& person : model.get_persons()) {
++        const auto state = mio::abm::InfectionState(
++            mio::DiscreteDistribution<size_t>::get_instance()(mio::thread_local_rng(), exposed_distribution));
++        if (state != mio::abm::InfectionState::Susceptible) {
++            auto rng = mio::abm::PersonalRandomNumberGenerator(model.get_rng(), person);
++            person.add_new_infection(
++                mio::abm::Infection(rng, mio::abm::VirusVariant::Wildtype, person.get_age(), model.parameters, t0, state));
++        }
++    }
++
++    // Advance day by day to import infections at the start of every day. Records resolved at the end of a
++    // day are cleared before the next advance logs again, so no test is counted twice.
++    auto sim = mio::abm::Simulation(t0, std::move(model));
++    mio::History<mio::DataWriterToMemory, LogSurveillanceRecords> history;
++    for (int day = 0; day < sim_days; ++day) {
++        const auto t = t0 + mio::abm::days(day);
++        if (import_until_day < 0 || day < import_until_day) {
++            seed_importations(sim.get_model(), t, import_rate_per_day);
++        }
++        if (day > 0) {
++            sim.get_model().get_surveillance_testing().clear_resolved_records();
++        }
++        sim.advance(t + mio::abm::days(1), history);
++    }
++    const auto tmax = t0 + mio::abm::days(sim_days);
++
++    std::vector<std::array<double, 8>> positives;
++    std::map<std::array<int, 4>, int> negative_counts;
++    for (const auto& records : std::get<0>(history.get_log())) {
++        for (const auto& r : records) {
++            const int day = static_cast<int>(std::floor(r.test_time.days()));
++            const int age = static_cast<int>(r.age.get());
++            const int loc = static_cast<int>(r.location_type);
++            const int src = static_cast<int>(r.source);
++            if (r.positive) {
++                positives.push_back({double(day), double(r.person_id.get()), double(age), double(loc), r.ct_value,
++                                     double(src), double(static_cast<int>(r.infection_state)), r.infection_age});
++            }
++            else {
++                negative_counts[{day, src, age, loc}] += 1;
++            }
++        }
++    }
++
++    Eigen::MatrixXd positives_matrix(static_cast<Eigen::Index>(positives.size()), 8);
++    for (size_t i = 0; i < positives.size(); ++i) {
++        for (size_t j = 0; j < 8; ++j) {
++            positives_matrix(Eigen::Index(i), Eigen::Index(j)) = positives[i][j];
++        }
++    }
++    Eigen::MatrixXd negatives_matrix(static_cast<Eigen::Index>(negative_counts.size()), 5);
++    Eigen::Index row = 0;
++    for (const auto& [key, count] : negative_counts) {
++        negatives_matrix.row(row++) << key[0], key[1], key[2], key[3], count;
++    }
++
++    Eigen::MatrixXd n_ever_infected = Eigen::MatrixXd::Zero(1, 1);
++    for (auto& person : sim.get_model().get_persons()) {
++        if (person.get_infection_state(tmax) != mio::abm::InfectionState::Susceptible) {
++            n_ever_infected(0, 0) += 1;
++        }
++    }
++
++    std::map<std::string, Eigen::MatrixXd> out = {
++        {"positives", positives_matrix}, {"negatives", negatives_matrix}, {"n_ever_infected", n_ever_infected}};
++    if (return_compartments) {
++        Eigen::MatrixXd compartments =
++            Eigen::MatrixXd::Zero(sim_days, static_cast<Eigen::Index>(mio::abm::InfectionState::Count));
++        for (int day = 0; day < sim_days; ++day) {
++            for (auto& person : sim.get_model().get_persons()) {
++                compartments(day, static_cast<Eigen::Index>(person.get_infection_state(t0 + mio::abm::days(day)))) +=
++                    1;
++            }
++        }
++        out["compartments"] = compartments;
++    }
++    return out;
++}
++
++Eigen::MatrixXd sample_infection_courses(const Population& population,
++                                         const std::map<std::string, ScalarType>& params, int n, std::uint64_t seed)
++{
++    if (n <= 0) {
++        throw std::invalid_argument("n must be positive");
++    }
++    const auto& persons = population.model.get_persons();
++    if (persons.empty()) {
++        throw std::invalid_argument("the population has no Persons");
++    }
++    auto model = population.model;
++    const auto settings = apply_parameters(model, params, population.isolation);
++    model.parameters.get<mio::abm::ViralShedFactor>() = mio::ParameterDistributionConstant(1.0);
++
++    mio::Counter<uint32_t> counter{0};
++    auto rng = mio::abm::PersonalRandomNumberGenerator(mio::Key<uint64_t>(seed), 0, counter);
++    const std::vector<ScalarType> uniform_over_persons(persons.size(), 1.0);
++    const auto start = mio::abm::TimePoint(0);
++    // What the assay would make of a sample of this load, see PcrAssayParameters. Without the counting process
++    // the cutoff is a hard threshold.
++    const auto& assay   = settings.assay;
++    auto detects        = [&assay](ScalarType viral_load) {
++        const ScalarType ct = assay.a - assay.b * viral_load;
++        if (assay.copies_at_cutoff <= 0.0) {
++            return assay.sample_adequacy * (ct < assay.cutoff ? 1.0 : 0.0);
++        }
++        // Positive when the reaction receives more than copies_at_cutoff copies, i.e. reads below the cutoff.
++        const ScalarType mean = assay.copies_at_cutoff * std::pow(10.0, (assay.cutoff - ct) / assay.b);
++        ScalarType below = 0.0, term = std::exp(-mean);
++        for (int k = 0; k <= static_cast<int>(assay.copies_at_cutoff); ++k) {
++            below += term;
++            term *= mean / (k + 1);
++        }
++        return assay.sample_adequacy * (1.0 - below);
++    };
++    const auto nan   = std::numeric_limits<double>::quiet_NaN();
++
++    Eigen::MatrixXd out(n, 11);
++    for (int i = 0; i < n; ++i) {
++        // The AgeGroup of a random Person, so a structured population is sampled by its age distribution.
++        const auto age =
++            persons[mio::DiscreteDistribution<size_t>::get_instance()(rng, uniform_over_persons)].get_age();
++        const mio::abm::Infection infection(rng, mio::abm::VirusVariant::Wildtype, age, model.parameters, start,
++                                            mio::abm::InfectionState::Exposed);
++        const auto& course = infection.get_infection_course();
++        auto first_time_in = [&](mio::abm::InfectionState state) {
++            const auto it = std::find_if(course.begin(), course.end(), [state](const auto& entry) {
++                return entry.second == state;
++            });
++            return it == course.end() ? nan : (it->first - start).days();
++        };
++
++        const auto onset = first_time_in(mio::abm::InfectionState::InfectedSymptoms);
++
++        // Midpoint rule with hourly steps, as in the transmission.
++        ScalarType shed = 0.0, weighted_shed = 0.0, squared_shed = 0.0, presymptomatic_shed = 0.0;
++        ScalarType first_detected = nan, last_detected = nan;
++        ScalarType culturable_hours = 0.0;
++        for (auto t = start; t < infection.get_end_date(); t += mio::abm::hours(1)) {
++            const auto mid      = t + mio::abm::minutes(30);
++            const auto since    = (mid - start).days();
++            const auto shed_now = infection.get_viral_shed(mid);
++            // Culturable virus is roughly what sits above 10^5 copies/ml, the usual threshold in culture studies.
++            if (infection.get_viral_load(mid) >= 5.0) {
++                culturable_hours += 1.0;
++            }
++            if (detects(infection.get_viral_load(mid)) >= 0.5) {
++                if (std::isnan(first_detected)) {
++                    first_detected = since;
++                }
++                last_detected = since;
++            }
++            shed += shed_now;
++            weighted_shed += shed_now * since;
++            squared_shed += shed_now * since * since;
++            if (since < onset) {
++                presymptomatic_shed += shed_now;
++            }
++        }
++
++        const auto& viral_load = infection.get_viral_load_parameters();
++
++        out(i, 0) = first_detected;
++        out(i, 1) = viral_load.peak / viral_load.incline;
++        out(i, 2) = onset;
++        out(i, 3) = first_time_in(mio::abm::InfectionState::Recovered);
++        out(i, 4) = (infection.get_end_date() - start).days();
++        out(i, 5) = shed / 24.0;
++        out(i, 6) = shed > 0.0 ? weighted_shed / shed : nan;
++        out(i, 7) = std::isnan(onset) ? nan : presymptomatic_shed / 24.0;
++        out(i, 8) = shed > 0.0 ? squared_shed / shed : nan;
++        out(i, 9) = last_detected;
++        out(i, 10) = culturable_hours / 24.0;
++    }
++    return out;
++}
++
++} // namespace abm_surveillance
++} // namespace mio
+diff --git a/cpp/models/abm_surveillance/forward_pass.h b/cpp/models/abm_surveillance/forward_pass.h
+new file mode 100644
+index 00000000..c4db7ae9
+--- /dev/null
++++ b/cpp/models/abm_surveillance/forward_pass.h
+@@ -0,0 +1,89 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#ifndef MIO_ABM_SURVEILLANCE_FORWARD_PASS_H
++#define MIO_ABM_SURVEILLANCE_FORWARD_PASS_H
++
++#include "abm/pcr_surveillance.h"
++#include "abm_surveillance/population.h"
++#include "memilio/config.h"
++
++#include <Eigen/Core>
++#include <cstdint>
++#include <map>
++#include <string>
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++/**
++ * @brief Simulate one epidemic under PCR surveillance and return the resolved tests.
++ *
++ * The population is copied and gets its own random number stream, so runs can share a population and run
++ * concurrently.
++ *
++ * @param[in] population The pre-built population.
++ * @param[in] params Parameters of the run, see apply_parameters.
++ * @param[in] design The surveillance design.
++ * @param[in] return_compartments Whether to also return the daily number of Person%s per #InfectionState.
++ * @param[in] sim_days Number of simulated days.
++ * @param[in] initial_exposed_frac Probability of every Person to be Exposed at the start.
++ * @param[in] import_rate_per_day Mean number of imported infections per day, 0 for a closed population.
++ * @return Map with the entries
++ * - "positives": one row per positive test with day, PersonId, AgeGroup, LocationType, Ct value, TestSource and
++ *   #InfectionState at sampling,
++ * - "negatives": one row per day, TestSource, AgeGroup and LocationType with the number of negative tests,
++ * - "n_ever_infected": the number of Person%s infected until the end, as a 1x1 matrix,
++ * - "compartments" (optional): the number of Person%s per day and #InfectionState.
++ */
++std::map<std::string, Eigen::MatrixXd> forward_pass(const Population& population,
++                                                    const std::map<std::string, ScalarType>& params,
++                                                    const mio::abm::TestingBudget& design,
++                                                    bool return_compartments = false, int sim_days = 30,
++                                                    ScalarType initial_exposed_frac = 0.1,
++                                                    ScalarType import_rate_per_day = 0.0, std::uint64_t seed = 0,
++                                                    int import_until_day = -1);
++
++/**
++ * @brief Draw infection courses with the Infection of the Model, one per row, starting at infection.
++ *
++ * Columns in days since infection: 0 a test first comes back positive with probability 1/2, 1 viral peak,
++ * 2 symptom onset (NaN if asymptomatic), 3 recovery (NaN if the Person dies), 4 end of the viral load curve,
++ * 5 integral of the viral shed, 6 mean time since infection weighted by the viral shed, 7 the part of the shed
++ * integral before symptom onset (NaN if asymptomatic), 8 mean squared time since infection weighted by the shed.
++ * 9 a test last comes back positive with probability 1/2,
++ * 10 time with a viral load above 10^5 copies/ml, the concentration around which virus stops being culturable.
++ * Columns 6 and 8 give the mean and the variance of the generation interval, column 7 the presymptomatic share of
++ * transmission. The individual viral shed factor is fixed to its mean of 1.
++ *
++ * @param[in] population The population, whose AgeGroup%s are sampled.
++ * @param[in] params Parameters, see apply_parameters.
++ * @param[in] n Number of courses.
++ * @param[in] seed Seed of the random number generator.
++ */
++Eigen::MatrixXd sample_infection_courses(const Population& population,
++                                         const std::map<std::string, ScalarType>& params, int n = 4000,
++                                         std::uint64_t seed = 4242);
++
++} // namespace abm_surveillance
++} // namespace mio
++
++#endif // MIO_ABM_SURVEILLANCE_FORWARD_PASS_H
+diff --git a/cpp/models/abm_surveillance/population.cpp b/cpp/models/abm_surveillance/population.cpp
+new file mode 100644
+index 00000000..7535e076
+--- /dev/null
++++ b/cpp/models/abm_surveillance/population.cpp
+@@ -0,0 +1,83 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm_surveillance/population.h"
++#include "abm/simulation.h"
++#include "memilio/utils/logging.h"
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++Population build_simple_population(int total_population)
++{
++    mio::set_log_level(mio::LogLevel::warn);
++    auto model      = mio::abm::Model(1);
++    model.get_rng() = mio::thread_local_rng();
++
++    // With no other LocationType in the Model, the mobility rules never move anyone out of the Home.
++    auto home_id = model.add_location(mio::abm::LocationType::Home);
++    for (int i = 0; i < total_population; ++i) {
++        auto person_id = model.add_person(home_id, mio::AgeGroup(0));
++        model.assign_location(person_id, home_id);
++    }
++    model.get_location(home_id).get_infection_parameters().get<mio::abm::ContactRates>().get_baseline()(0, 0) =
++        C_MEAN_CONTACTS_PER_DAY;
++
++    // Every contact is a direct contact, and without Hospital or ICU there is no severe course.
++    model.parameters.get<mio::abm::AerosolTransmissionRates>()  = 0.0;
++    model.parameters.get<mio::abm::SeverePerInfectedSymptoms>() = mio::UncertainValue<ScalarType>(0.0);
++    return {std::move(model), IsolationSemantics::SharedLocation};
++}
++
++ScalarType mean_daily_contacts(const Population& population, int num_days)
++{
++    if (num_days <= 0) {
++        return 0.0;
++    }
++    const auto num_age_groups = population.model.parameters.get_num_groups();
++    const auto t0             = mio::abm::TimePoint(0);
++    auto sim                  = mio::abm::Simulation(t0, mio::abm::Model(population.model));
++
++    ScalarType total = 0.0;
++    const int num_hours = 24 * num_days;
++    for (int h = 1; h <= num_hours; ++h) {
++        sim.advance(t0 + mio::abm::hours(h));
++        auto& model = sim.get_model();
++        for (auto& person : model.get_persons()) {
++            const auto& baseline = model.get_location(person.get_location())
++                                       .get_infection_parameters()
++                                       .get<mio::abm::ContactRates>()
++                                       .get_baseline();
++            const auto i = static_cast<Eigen::Index>(person.get_age().get());
++            for (size_t j = 0; j < num_age_groups; ++j) {
++                total += baseline(i, static_cast<Eigen::Index>(j));
++            }
++        }
++    }
++    const auto num_persons = sim.get_model().get_persons().size();
++    if (num_persons == 0) {
++        return 0.0;
++    }
++    return total / static_cast<ScalarType>(num_persons) / static_cast<ScalarType>(num_hours);
++}
++
++} // namespace abm_surveillance
++} // namespace mio
+diff --git a/cpp/models/abm_surveillance/population.h b/cpp/models/abm_surveillance/population.h
+new file mode 100644
+index 00000000..b3810d5c
+--- /dev/null
++++ b/cpp/models/abm_surveillance/population.h
+@@ -0,0 +1,69 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#ifndef MIO_ABM_SURVEILLANCE_POPULATION_H
++#define MIO_ABM_SURVEILLANCE_POPULATION_H
++
++#include "abm/model.h"
++#include "memilio/config.h"
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++/// Mean number of contacts per Person per day that every population structure is built to.
++constexpr ScalarType C_MEAN_CONTACTS_PER_DAY = 10.0;
++
++/**
++ * @brief How isolation suppresses transmission in a population structure.
++ */
++enum class IsolationSemantics
++{
++    SharedLocation, ///< Everyone mixes in one Location, so an isolating Person stops shedding.
++    Mobility, ///< An isolating Person stays at home.
++};
++
++/**
++ * @brief A pre-built population. Every run copies it, so one population serves many runs.
++ */
++struct Population {
++    mio::abm::Model model;
++    IsolationSemantics isolation;
++};
++
++/**
++ * @brief Build a population with one AgeGroup in one shared Location.
++ * With a single AgeGroup the contact matrix is the scalar C_MEAN_CONTACTS_PER_DAY and mixing is homogeneous.
++ * @param[in] total_population Number of Person%s.
++ */
++Population build_simple_population(int total_population);
++
++/**
++ * @brief Mean number of contacts a Person has per day, realised over the given number of simulated days.
++ * Each hour, the row sum of the ContactRates of every Person at their current Location is averaged.
++ * @param[in] population The population, copied for the simulation.
++ * @param[in] num_days Number of days to simulate.
++ */
++ScalarType mean_daily_contacts(const Population& population, int num_days = 1);
++
++} // namespace abm_surveillance
++} // namespace mio
++
++#endif // MIO_ABM_SURVEILLANCE_POPULATION_H
+diff --git a/cpp/models/abm_surveillance/surveillance_parameters.cpp b/cpp/models/abm_surveillance/surveillance_parameters.cpp
+new file mode 100644
+index 00000000..80a48168
+--- /dev/null
++++ b/cpp/models/abm_surveillance/surveillance_parameters.cpp
+@@ -0,0 +1,270 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm_surveillance/surveillance_parameters.h"
++#include "abm/intervention_type.h"
++#include "abm/parameters.h"
++
++#include <cmath>
++#include <functional>
++#include <limits>
++#include <stdexcept>
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++namespace
++{
++enum class Range
++{
++    Any,
++    Positive,
++    NonNegative,
++    Probability,
++};
++
++struct Setter {
++    Range range;
++    std::function<void(ScalarType)> set;
++};
++
++void check_range(const std::string& name, ScalarType value, Range range)
++{
++    const bool valid = range == Range::Any || (range == Range::Positive && value > 0.0) ||
++                       (range == Range::NonNegative && value >= 0.0) ||
++                       (range == Range::Probability && value >= 0.0 && value <= 1.0);
++    if (!valid) {
++        const char* expected = range == Range::Positive      ? "positive"
++                               : range == Range::NonNegative ? "non-negative"
++                                                             : "in [0, 1]";
++        throw std::invalid_argument("parameter '" + name + "' must be " + expected);
++    }
++}
++
++void reject(const std::string& name, const std::string& reason)
++{
++    throw std::invalid_argument("parameter '" + name + "' " + reason);
++}
++} // namespace
++
++SurveillanceSettings apply_parameters(mio::abm::Model& model, const std::map<std::string, ScalarType>& params,
++                                      IsolationSemantics isolation)
++{
++    SurveillanceSettings settings;
++    auto& parameters = model.parameters;
++    auto& kinetics   = parameters.get<mio::abm::ViralKineticsParameter>();
++    auto& onset      = parameters.get<mio::abm::OnsetOffsetParameter>();
++    auto& assay      = settings.assay;
++    parameters.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++
++    // In a shared Location nobody isolates unless quarantine_compliance is given.
++    if (isolation == IsolationSemantics::SharedLocation) {
++        for (auto& person : model.get_persons()) {
++            person.set_compliance(mio::abm::InterventionType::Isolation, 0.0);
++        }
++    }
++
++    // Parameters that combine with others are collected and set after all are read.
++    const ScalarType not_given = std::numeric_limits<ScalarType>::quiet_NaN();
++    ScalarType t_symptomatic = not_given, t_symptomatic_log_sd = not_given, shed_factor_log_sd = not_given;
++    ScalarType ct_offset = 0.0;
++
++    auto for_all_shed_parameters = [&](auto&& f) {
++        for (auto& shed : parameters.get<mio::abm::ViralShedParameters>()) {
++            f(shed);
++        }
++    };
++
++    const std::map<std::string, Setter> setters = {
++        // transmission and the clinical course
++        {"beta", {Range::NonNegative, [&](ScalarType v) {
++                      parameters.get<mio::abm::InfectionRateFromViralShed>() = v;
++                  }}},
++        {"symptom_prob", {Range::Probability, [&](ScalarType v) {
++                              parameters.get<mio::abm::SymptomsPerInfectedNoSymptoms>() =
++                                  mio::UncertainValue<ScalarType>(v);
++                          }}},
++        {"t_symptomatic", {Range::Positive, [&](ScalarType v) {
++                               t_symptomatic = v;
++                           }}},
++        {"t_symptomatic_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                                      t_symptomatic_log_sd = v;
++                                  }}},
++        // the viral curve, see ViralKinetics
++        {"t_peak", {Range::Positive, [&](ScalarType v) {
++                        kinetics.t_peak_median = v;
++                    }}},
++        {"t_peak_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                               kinetics.t_peak_log_sd = v;
++                           }}},
++        {"v_peak_mean", {Range::Any, [&](ScalarType v) {
++                             kinetics.v_peak_mean = v;
++                         }}},
++        {"v_peak_sd", {Range::NonNegative, [&](ScalarType v) {
++                           kinetics.v_peak_sd = v;
++                       }}},
++        {"v_peak_min", {Range::Any, [&](ScalarType v) {
++                            kinetics.v_peak_min = v;
++                        }}},
++        {"v_peak_max", {Range::Any, [&](ScalarType v) {
++                            kinetics.v_peak_max = v;
++                        }}},
++        {"clearance", {Range::Positive, [&](ScalarType v) {
++                           kinetics.clearance_median = v;
++                       }}},
++        {"clearance_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                                  kinetics.clearance_log_sd = v;
++                              }}},
++        {"clearance_factor_asymptomatic", {Range::Positive, [&](ScalarType v) {
++                                               kinetics.clearance_factor_asymptomatic = v;
++                                           }}},
++        {"lod", {Range::Any, [&](ScalarType v) {
++                     kinetics.lod = v;
++                 }}},
++        {"tail_level", {Range::NonNegative, [&](ScalarType v) {
++                            kinetics.tail_level = v;
++                        }}},
++        {"end_level", {Range::Any, [&](ScalarType v) {
++                           kinetics.end_level = v;
++                       }}},
++        {"tail_duration", {Range::Positive, [&](ScalarType v) {
++                               kinetics.tail_duration_median = v;
++                           }}},
++        {"tail_duration_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                                      kinetics.tail_duration_log_sd = v;
++                                  }}},
++        // symptom onset relative to the viral peak, see OnsetOffset
++        {"onset_ratio", {Range::Positive, [&](ScalarType v) {
++                             onset.ratio = v;
++                         }}},
++        {"onset_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                              onset.log_sd = v;
++                          }}},
++        // infectiousness f * invlogit(shed_alpha + shed_beta * viral load), decaying after the peak
++        {"shed_alpha", {Range::Any, [&](ScalarType v) {
++                            for_all_shed_parameters([v](auto& shed) {
++                                shed.viral_shed_alpha = v;
++                            });
++                        }}},
++        {"shed_beta", {Range::Any, [&](ScalarType v) {
++                           for_all_shed_parameters([v](auto& shed) {
++                               shed.viral_shed_beta = v;
++                           });
++                       }}},
++        {"shed_decay_rate", {Range::NonNegative, [&](ScalarType v) {
++                                 for_all_shed_parameters([v](auto& shed) {
++                                     shed.viral_shed_post_peak_decay = v;
++                                 });
++                             }}},
++        {"shed_factor_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                                    shed_factor_log_sd = v;
++                                }}},
++        // isolation and care-seeking
++        {"quarantine_compliance", {Range::Probability, [&](ScalarType v) {
++                                       if (isolation == IsolationSemantics::SharedLocation) {
++                                           parameters.get<mio::abm::QuarantineEffectiveness>() = 1.0;
++                                       }
++                                       for (auto& person : model.get_persons()) {
++                                           person.set_compliance(mio::abm::InterventionType::Isolation, v);
++                                       }
++                                   }}},
++        {"quarantine_duration_days", {Range::NonNegative, [&](ScalarType v) {
++                                          parameters.get<mio::abm::QuarantineDuration>() = mio::abm::days(v);
++                                      }}},
++        {"care_seeking_prob", {Range::Probability, [&](ScalarType v) {
++                                   settings.care_seeking_prob = v;
++                               }}},
++        // the assay, see PcrAssayParameters
++        {"ct_intercept", {Range::Any, [&](ScalarType v) {
++                              assay.a = v;
++                          }}},
++        {"ct_offset", {Range::Any, [&](ScalarType v) {
++                           ct_offset = v;
++                       }}},
++        {"ct_slope", {Range::Positive, [&](ScalarType v) {
++                          assay.b = v;
++                      }}},
++        {"ct_noise_sd", {Range::NonNegative, [&](ScalarType v) {
++                             assay.sigma = v;
++                         }}},
++        {"ct_cutoff", {Range::Any, [&](ScalarType v) {
++                           assay.cutoff = v;
++                       }}},
++        {"sample_adequacy", {Range::Probability, [&](ScalarType v) {
++                                 assay.sample_adequacy = v;
++                             }}},
++        {"swab_log_sd", {Range::NonNegative, [&](ScalarType v) {
++                             assay.swab_log_sd = v;
++                         }}},
++        {"copies_at_cutoff", {Range::NonNegative, [&](ScalarType v) {
++                                  assay.copies_at_cutoff = v;
++                              }}},
++        {"specificity", {Range::Probability, [&](ScalarType v) {
++                             assay.specificity = v;
++                         }}},
++        {"contamination_ct_mean", {Range::Any, [&](ScalarType v) {
++                                       assay.contam_mean = v;
++                                   }}},
++        {"contamination_ct_sd", {Range::NonNegative, [&](ScalarType v) {
++                                     assay.contam_sd = v;
++                                 }}},
++    };
++
++    for (const auto& [name, value] : params) {
++        const auto setter = setters.find(name);
++        if (setter == setters.end()) {
++            reject(name, "is not a recognised parameter");
++        }
++        check_range(name, value, setter->second.range);
++        setter->second.set(value);
++    }
++
++    if (std::isnan(t_symptomatic) != std::isnan(t_symptomatic_log_sd)) {
++        reject("t_symptomatic", "and 't_symptomatic_log_sd' must be given together");
++    }
++    if (!std::isnan(t_symptomatic)) {
++        parameters.get<mio::abm::TimeInfectedSymptomsToRecovered>() =
++            mio::ParameterDistributionLogNormal(std::log(t_symptomatic), t_symptomatic_log_sd);
++    }
++    // The location is chosen such that the mean infectiousness factor is 1.
++    if (!std::isnan(shed_factor_log_sd)) {
++        parameters.get<mio::abm::ViralShedFactor>() = mio::AbstractParameterDistribution(
++            mio::ParameterDistributionLogNormal(-0.5 * shed_factor_log_sd * shed_factor_log_sd, shed_factor_log_sd));
++    }
++    assay.a += ct_offset;
++    if (!(kinetics.v_peak_min < kinetics.v_peak_max)) {
++        reject("v_peak_min", "must be smaller than 'v_peak_max'");
++    }
++    const bool tail_in_range = kinetics.lod < kinetics.tail_level && kinetics.tail_level < kinetics.v_peak_min;
++    if (kinetics.tail_level > 0.0 && !tail_in_range) {
++        reject("tail_level", "must lie between 'lod' and 'v_peak_min', or be 0 for no tail");
++    }
++    if (!std::isnan(kinetics.end_level) && !(kinetics.end_level <= kinetics.lod)) {
++        reject("end_level", "must not exceed 'lod': the curve ends at or below the limit of detection");
++    }
++    if (!(kinetics.lod < kinetics.v_peak_min)) {
++        reject("lod", "must be smaller than 'v_peak_min', or a Person may never become PCR-positive");
++    }
++    return settings;
++}
++
++} // namespace abm_surveillance
++} // namespace mio
+diff --git a/cpp/models/abm_surveillance/surveillance_parameters.h b/cpp/models/abm_surveillance/surveillance_parameters.h
+new file mode 100644
+index 00000000..c0aaf86f
+--- /dev/null
++++ b/cpp/models/abm_surveillance/surveillance_parameters.h
+@@ -0,0 +1,62 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#ifndef MIO_ABM_SURVEILLANCE_SURVEILLANCE_PARAMETERS_H
++#define MIO_ABM_SURVEILLANCE_SURVEILLANCE_PARAMETERS_H
++
++#include "abm/model.h"
++#include "abm/pcr_surveillance.h"
++#include "abm_surveillance/population.h"
++#include "memilio/config.h"
++
++#include <map>
++#include <string>
++
++namespace mio
++{
++namespace abm_surveillance
++{
++
++/**
++ * @brief The settings of the surveillance that are not part of the Model parameters.
++ */
++struct SurveillanceSettings {
++    ScalarType care_seeking_prob = 0.19; ///< Per-day probability that a symptomatic Person seeks a test.
++    mio::abm::PcrAssayParameters assay; ///< The assay, including the per-run Ct offset.
++};
++
++/**
++ * @brief Set the parameters of one run by name.
++ *
++ * The infection course is derived from the viral load. Parameters not given keep their defaults, an unknown
++ * name or a value out of range throws std::invalid_argument. The recognised names are listed in the
++ * implementation.
++ *
++ * @param[inout] model The Model to set the parameters of.
++ * @param[in] params Map from parameter name to value.
++ * @param[in] isolation How isolation suppresses transmission in this population.
++ * @return The settings of the surveillance.
++ */
++SurveillanceSettings apply_parameters(mio::abm::Model& model, const std::map<std::string, ScalarType>& params,
++                                      IsolationSemantics isolation);
++
++} // namespace abm_surveillance
++} // namespace mio
++
++#endif // MIO_ABM_SURVEILLANCE_SURVEILLANCE_PARAMETERS_H
+diff --git a/cpp/tests/CMakeLists.txt b/cpp/tests/CMakeLists.txt
+index 1dbcf7b6..a908e8c2 100644
+--- a/cpp/tests/CMakeLists.txt
++++ b/cpp/tests/CMakeLists.txt
+@@ -42,6 +42,8 @@ set(TESTSOURCES
+     test_abm_simulation.cpp
+     test_abm_serialization.cpp
+     test_abm_testing_strategy.cpp
++    test_abm_pcr_surveillance.cpp
++    test_abm_surveillance.cpp
+     test_abm_model.cpp
+     test_math_floating_point.cpp
+     test_math_time_series_functor.cpp
+@@ -115,7 +117,7 @@ endif()
+ 
+ add_executable(memilio-test ${TESTSOURCES})
+ target_include_directories(memilio-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+-target_link_libraries(memilio-test PRIVATE memilio ode_secir ode_seir ode_seirdb ode_secirvvs ode_secirts ode_seair ide_seir ide_secir lct_secir glct_secir abm gtest_main AD::AD graph_abm d_abm smm)
++target_link_libraries(memilio-test PRIVATE memilio ode_secir ode_seir ode_seirdb ode_secirvvs ode_secirts ode_seair ide_seir ide_secir lct_secir glct_secir abm gtest_main AD::AD graph_abm abm_surveillance d_abm smm)
+ target_compile_options(memilio-test PRIVATE ${MEMILIO_CXX_FLAGS_ENABLE_WARNING_ERRORS})
+ 
+ # make unit tests find the test data files
+diff --git a/cpp/tests/test_abm_infection.cpp b/cpp/tests/test_abm_infection.cpp
+index f8c7650d..40f667c1 100644
+--- a/cpp/tests/test_abm_infection.cpp
++++ b/cpp/tests/test_abm_infection.cpp
+@@ -20,6 +20,8 @@
+ */
+ 
+ #include "abm/location_type.h"
++#include "abm/model.h"
++#include "abm/model_functions.h"
+ #include "abm/parameters.h"
+ #include "abm/person.h"
+ #include "abm/person_id.h"
+@@ -28,6 +30,10 @@
+ #include "memilio/utils/parameter_distributions.h"
+ #include "random_number_test.h"
+ 
++#include <cmath>
++#include <numeric>
++#include <vector>
++
+ using TestInfection = RandomNumberTest;
+ 
+ /**
+@@ -114,6 +120,95 @@ TEST_F(TestInfection, init)
+                 9.1105119440064545e-05, 1e-14);
+ }
+ 
++/**
++ * @brief A Person with a derived infection course transmits while the viral load curve runs, also after recovery.
++ */
++TEST_F(TestInfection, derivedCourseTransmitsOnTheCurve)
++{
++    mio::abm::Model model(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++    auto& params     = model.parameters;
++
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    auto& kinetics            = params.get<mio::abm::ViralKineticsParameter>();
++    kinetics.t_peak_median    = 5.0;
++    kinetics.t_peak_log_sd    = 0.0;
++    kinetics.v_peak_mean      = 8.0;
++    kinetics.v_peak_sd        = 0.0;
++    kinetics.clearance_median = 10.0;
++    kinetics.clearance_log_sd = 0.0;
++    kinetics.lod              = 2.0;
++    params.get<mio::abm::OnsetOffsetParameter>().ratio  = 1.2;   // onset at 1.2 * 5 d = 6 d
++    params.get<mio::abm::OnsetOffsetParameter>().log_sd = 0.0;
++    params.get<mio::abm::TimeInfectedSymptomsToRecovered>()[{virus, age}] = mio::ParameterDistributionConstant(4.0);
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}]   = 1.0;
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}]       = 0.0;
++    params.get<mio::abm::ViralShedFactor>()[{virus, age}]                 = mio::ParameterDistributionConstant(1.0);
++
++    const auto home = model.add_location(mio::abm::LocationType::Home);
++    const auto id   = model.add_person(home, age);
++    auto& person    = model.get_person(id);
++    const auto t0   = mio::abm::TimePoint(0);
++    auto counter    = mio::Counter<uint32_t>(0);
++    auto prng       = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++    person.add_new_infection(mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed));
++
++    // Onset at day 6, recovery at day 10 and the curve ends at day 5 + 8 / 0.6 = 18.3.
++    const auto t = t0 + mio::abm::days(14);
++    ASSERT_FALSE(person.is_infected(t));
++    ASSERT_TRUE(person.get_infection().transmission_follows_viral_load());
++    ASSERT_TRUE(person.get_infection().is_shedding(t));
++
++    const auto& location = model.get_location(home);
++    mio::abm::AirExposureRates air;
++    air.resize({mio::abm::CellIndex(location.get_cells().size()), mio::abm::VirusVariant::Count});
++    std::fill(air.begin(), air.end(), 0.0);
++    mio::abm::ContactExposureRates contact;
++    contact.resize({mio::abm::CellIndex(location.get_cells().size()), mio::abm::VirusVariant::Count,
++                    mio::AgeGroup(num_age_groups)});
++    std::fill(contact.begin(), contact.end(), 0.0);
++
++    mio::abm::add_exposure_contribution(air, contact, person, location, params, t, mio::abm::hours(1));
++    EXPECT_GT(std::accumulate(contact.begin(), contact.end(), 0.0), 0.0);
++}
++
++/**
++ * @brief The viral shed decays exponentially after the peak of the viral load.
++ */
++TEST_F(TestInfection, viralShedPostPeakDecay)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    // Peak at day 4, symptomatic from day 5 to day 7.
++    params.get<mio::abm::ViralLoadDistributions>()[{virus, age}] = {
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(8.0)),
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(2.0)),
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(-0.5))};
++    params.get<mio::abm::ViralShedFactor>()[{virus, age}]         = mio::ParameterDistributionConstant(1.0);
++    params.get<mio::abm::TimeExposedToNoSymptoms>()[{virus, age}] = mio::ParameterDistributionConstant(3.0);
++    params.get<mio::abm::TimeInfectedNoSymptomsToSymptoms>()[{virus, age}] = mio::ParameterDistributionConstant(2.0);
++    params.get<mio::abm::TimeInfectedSymptomsToRecovered>()[{virus, age}]  = mio::ParameterDistributionConstant(2.0);
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}]    = 1.0;
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}]        = 0.0;
++
++    const auto t0          = mio::abm::TimePoint(0);
++    const auto before_peak = t0 + mio::abm::days(3) + mio::abm::hours(12);
++    const auto after_peak  = t0 + mio::abm::days(6);
++    auto counter           = mio::Counter<uint32_t>(0);
++    auto prng              = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++
++    auto constant = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++    EXPECT_FALSE(constant.transmission_follows_viral_load());
++    params.get<mio::abm::ViralShedParameters>()[{virus, age}].viral_shed_post_peak_decay = 0.5;
++    auto decaying = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++
++    EXPECT_NEAR(decaying.get_viral_shed(before_peak), constant.get_viral_shed(before_peak), 1e-14);
++    EXPECT_NEAR(decaying.get_viral_shed(after_peak), constant.get_viral_shed(after_peak) * std::exp(-1.0), 1e-12);
++}
++
+ /**
+  * @brief Test infection initialization with variable initial state time.
+  */
+@@ -388,3 +483,275 @@ TEST_F(TestInfection, getPersonalProtectiveFactor)
+         latest_protection.type, age_group_15_to_34, mio::abm::VirusVariant::Wildtype}](t.days());
+     EXPECT_NEAR(high_viral_protection_factor, 0.81, eps);
+ }
++
++/**
++ * @brief Test the infection course derived from a deterministic viral load curve.
++ */
++TEST_F(TestInfection, derivedCourseDeterministic)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    auto& kinetics                       = params.get<mio::abm::ViralKineticsParameter>();
++    kinetics.t_peak_median               = 5.0;
++    kinetics.t_peak_log_sd               = 0.0;
++    kinetics.v_peak_mean                 = 8.0;
++    kinetics.v_peak_sd                   = 0.0;
++    kinetics.clearance_median            = 10.0;
++    kinetics.clearance_log_sd            = 0.0;
++    kinetics.clearance_factor_asymptomatic = 0.5;
++    kinetics.lod                         = 2.0;
++    auto& offset      = params.get<mio::abm::OnsetOffsetParameter>();
++    offset.ratio      = 1.2;   // onset at 1.2 * 5 d = 6 d
++    offset.log_sd     = 0.0;
++    params.get<mio::abm::TimeInfectedSymptomsToRecovered>()[{virus, age}] =
++        mio::ParameterDistributionConstant(4.0);
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}] = 0.0;
++
++    const auto t0  = mio::abm::TimePoint(0);
++    const auto eps = 1e-9;
++
++    auto counter = mio::Counter<uint32_t>(0);
++    auto prng    = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++
++    // Symptomatic: incline 8 / 5, so the limit of detection is crossed at day 1.25, decline -(8 - 2) / 10, so the
++    // curve ends at day 5 + 8 / 0.6, onset at day 5 + 1 and recovery 4 days later.
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}] = 1.0;
++    auto symptomatic = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++
++    EXPECT_NEAR(symptomatic.get_viral_load_parameters().incline, 1.6, eps);
++    EXPECT_NEAR(symptomatic.get_viral_load_parameters().decline, -0.6, eps);
++    EXPECT_NEAR(symptomatic.get_viral_load_parameters().peak, 8.0, eps);
++    EXPECT_EQ(symptomatic.get_start_date(), t0);
++    EXPECT_NEAR((symptomatic.get_end_date() - t0).days(), 5.0 + 8.0 / 0.6, 1e-3);
++
++    const auto& course = symptomatic.get_infection_course();
++    ASSERT_EQ(course.size(), 4);
++    EXPECT_EQ(course[0].second, mio::abm::InfectionState::Exposed);
++    EXPECT_EQ(course[0].first, t0);
++    EXPECT_EQ(course[1].second, mio::abm::InfectionState::InfectedNoSymptoms);
++    EXPECT_NEAR((course[1].first - t0).days(), 1.25, 1e-3);
++    EXPECT_EQ(course[2].second, mio::abm::InfectionState::InfectedSymptoms);
++    EXPECT_NEAR((course[2].first - t0).days(), 6.0, 1e-3);
++    EXPECT_EQ(course[3].second, mio::abm::InfectionState::Recovered);
++    EXPECT_NEAR((course[3].first - t0).days(), 10.0, 1e-3);
++
++    // Shedding follows the curve beyond recovery.
++    EXPECT_TRUE(symptomatic.is_shedding(t0 + mio::abm::days(12)));
++    EXPECT_GT(symptomatic.get_viral_shed(t0 + mio::abm::days(12)), 0.0);
++    EXPECT_FALSE(symptomatic.is_shedding(t0 + mio::abm::days(19)));
++
++    // Asymptomatic: the clearance time is halved and the Person recovers at the end of the curve.
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}] = 0.0;
++    auto asymptomatic = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++    EXPECT_NEAR(asymptomatic.get_viral_load_parameters().decline, -1.2, eps);
++    const auto& acourse = asymptomatic.get_infection_course();
++    ASSERT_EQ(acourse.size(), 3);
++    EXPECT_EQ(acourse[1].second, mio::abm::InfectionState::InfectedNoSymptoms);
++    EXPECT_NEAR((acourse[1].first - t0).days(), 1.25, 1e-3);
++    EXPECT_EQ(acourse[2].second, mio::abm::InfectionState::Recovered);
++    EXPECT_NEAR((acourse[2].first - t0).days(), 5.0 + 8.0 / 1.2, 1e-3);
++    EXPECT_NEAR((asymptomatic.get_end_date() - t0).days(), 5.0 + 8.0 / 1.2, 1e-3);
++}
++
++/**
++ * @brief With a tail, the viral load declines fast to tail_level and then slowly to the limit of detection.
++ */
++TEST_F(TestInfection, derivedCourseTail)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    auto& kinetics                         = params.get<mio::abm::ViralKineticsParameter>();
++    kinetics.t_peak_median                 = 5.0;
++    kinetics.t_peak_log_sd                 = 0.0;
++    kinetics.v_peak_mean                   = 8.0;
++    kinetics.v_peak_sd                     = 0.0;
++    kinetics.clearance_median              = 10.0;
++    kinetics.clearance_log_sd              = 0.0;
++    kinetics.clearance_factor_asymptomatic = 0.5;
++    kinetics.lod                           = 2.0;
++    kinetics.tail_level                    = 4.0;
++    kinetics.tail_duration_median          = 8.0;
++    kinetics.tail_duration_log_sd          = 0.0;
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}] = 0.0;
++
++    const auto t0 = mio::abm::TimePoint(0);
++    auto counter  = mio::Counter<uint32_t>(0);
++    auto prng     = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++
++    // Asymptomatic: the fast decline from 8 to 4 takes 5 days, so the tail starts at day 10 and ends at day 18.
++    auto infection = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++    EXPECT_NEAR(infection.get_viral_load(t0 + mio::abm::days(10)), 4.0, 1e-6);
++    EXPECT_NEAR(infection.get_viral_load(t0 + mio::abm::days(14)), 3.0, 1e-6);
++    EXPECT_NEAR((infection.get_end_date() - t0).days(), 18.0, 1e-3);
++    // The Person recovers at the start of the tail and stays PCR-detectable until its end.
++    const auto& course = infection.get_infection_course();
++    EXPECT_EQ(course.back().second, mio::abm::InfectionState::Recovered);
++    EXPECT_NEAR((course.back().first - t0).days(), 10.0, 1e-3);
++}
++
++/**
++ * @brief The incubation period is log-normal, because symptom onset is a multiple of the time to the viral peak.
++ *
++ * An additive offset from the peak cannot produce that shape: it leaves the logarithm left-skewed. This holds the
++ * multiplicative rule, so a reintroduced additive one fails here rather than in the incubation period much later.
++ */
++TEST_F(TestInfection, derivedIncubationIsLogNormal)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    auto& kinetics            = params.get<mio::abm::ViralKineticsParameter>();
++    kinetics.t_peak_median    = 5.0;
++    kinetics.t_peak_log_sd    = 0.0;   // so the onset draw is the only thing that varies
++    kinetics.v_peak_mean      = 8.0;
++    kinetics.v_peak_sd        = 0.0;
++    kinetics.clearance_median = 10.0;
++    kinetics.clearance_log_sd = 0.0;
++    kinetics.lod              = 2.0;
++    auto& offset  = params.get<mio::abm::OnsetOffsetParameter>();
++    offset.ratio  = 1.2;
++    offset.log_sd = 0.25;
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}]   = 1.0;
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}]       = 0.0;
++    params.get<mio::abm::TimeInfectedSymptomsToRecovered>()[{virus, age}] = mio::ParameterDistributionConstant(4.0);
++
++    const auto t0 = mio::abm::TimePoint(0);
++    auto counter  = mio::Counter<uint32_t>(0);
++    auto prng     = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++
++    std::vector<double> log_onset;
++    log_onset.reserve(4000);
++    for (int i = 0; i < 4000; ++i) {
++        auto infection     = mio::abm::Infection(prng, virus, age, params, t0, mio::abm::InfectionState::Exposed);
++        const auto& course = infection.get_infection_course();
++        ASSERT_EQ(course.size(), 4);
++        ASSERT_EQ(course[2].second, mio::abm::InfectionState::InfectedSymptoms);
++        log_onset.push_back(std::log((course[2].first - t0).days()));
++    }
++
++    double mean = 0.0;
++    for (double x : log_onset) {
++        mean += x;
++    }
++    mean /= static_cast<double>(log_onset.size());
++    double m2 = 0.0, m3 = 0.0;
++    for (double x : log_onset) {
++        m2 += (x - mean) * (x - mean);
++        m3 += (x - mean) * (x - mean) * (x - mean);
++    }
++    m2 /= static_cast<double>(log_onset.size());
++    m3 /= static_cast<double>(log_onset.size());
++
++    // The logarithm is normal with the requested median and spread, and symmetric.
++    EXPECT_NEAR(mean, std::log(5.0 * 1.2), 0.02);
++    EXPECT_NEAR(std::sqrt(m2), 0.25, 0.02);
++    // The standard error of the skewness at n = 4000 is about 0.04.
++    EXPECT_NEAR(m3 / (m2 * std::sqrt(m2)), 0.0, 0.15);
++}
++
++/**
++ * @brief Seeding a derived infection course in a later state shifts the course and the curve into the past.
++ */
++TEST_F(TestInfection, derivedCourseSeeding)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    auto& kinetics            = params.get<mio::abm::ViralKineticsParameter>();
++    kinetics.t_peak_median    = 5.0;
++    kinetics.t_peak_log_sd    = 0.0;
++    kinetics.v_peak_mean      = 8.0;
++    kinetics.v_peak_sd        = 0.0;
++    kinetics.clearance_median = 10.0;
++    kinetics.clearance_log_sd = 0.0;
++    kinetics.lod              = 2.0;
++    params.get<mio::abm::OnsetOffsetParameter>().ratio  = 1.2;   // onset at 1.2 * 5 d = 6 d
++    params.get<mio::abm::OnsetOffsetParameter>().log_sd = 0.0;
++    params.get<mio::abm::TimeInfectedSymptomsToRecovered>()[{virus, age}] =
++        mio::ParameterDistributionConstant(4.0);
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}] = 0.0;
++    // Mostly asymptomatic, so seeding InfectedSymptoms has to force the symptomatic branch.
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}] = 0.05;
++
++    const auto t_init = mio::abm::TimePoint(0) + mio::abm::days(30);
++
++    auto counter = mio::Counter<uint32_t>(0);
++    auto prng    = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++
++    for (int i = 0; i < 20; ++i) {
++        auto seeded =
++            mio::abm::Infection(prng, virus, age, params, t_init, mio::abm::InfectionState::InfectedSymptoms);
++        // The infection started between onset (day 6) and recovery (day 10) before t_init.
++        EXPECT_EQ(seeded.get_infection_state(t_init), mio::abm::InfectionState::InfectedSymptoms);
++        const auto age_of_infection = (t_init - seeded.get_start_date()).days();
++        EXPECT_GE(age_of_infection, 6.0 - 1e-3);
++        EXPECT_LE(age_of_infection, 10.0 + 1e-3);
++        EXPECT_NEAR((seeded.get_end_date() - seeded.get_start_date()).days(), 5.0 + 8.0 / 0.6, 1e-3);
++    }
++
++    // A new infection starts at t_init.
++    auto fresh = mio::abm::Infection(prng, virus, age, params, t_init, mio::abm::InfectionState::Exposed);
++    EXPECT_EQ(fresh.get_start_date(), t_init);
++}
++
++/**
++ * @brief Seeding a derived infection course as Recovered places the Person exactly at the start of recovery.
++ */
++TEST_F(TestInfection, derivedCourseSeedingAtRecoveredIsExact)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++    params.get<mio::abm::InfectionCourseModeParameter>() = mio::abm::InfectionCourseMode::DerivedFromViralLoad;
++    params.get<mio::abm::SeverePerInfectedSymptoms>()[{virus, age}]     = 0.0;
++    params.get<mio::abm::SymptomsPerInfectedNoSymptoms>()[{virus, age}] = 0.5;
++
++    const auto t_init = mio::abm::TimePoint(0);
++    auto counter      = mio::Counter<uint32_t>(0);
++    auto prng         = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++    for (int i = 0; i < 400; ++i) {
++        auto seeded = mio::abm::Infection(prng, virus, age, params, t_init, mio::abm::InfectionState::Recovered);
++        ASSERT_EQ(seeded.get_infection_state(t_init), mio::abm::InfectionState::Recovered);
++        const auto before = seeded.get_infection_state(t_init - mio::abm::seconds(1));
++        EXPECT_TRUE(before == mio::abm::InfectionState::InfectedSymptoms ||
++                    before == mio::abm::InfectionState::InfectedNoSymptoms);
++    }
++}
++
++/**
++ * @brief By default the infection course is drawn from the sojourn times.
++ */
++TEST_F(TestInfection, derivedCourseDefaultsToSojourn)
++{
++    auto params      = mio::abm::Parameters(num_age_groups);
++    const auto virus = mio::abm::VirusVariant::Wildtype;
++    const auto age   = age_group_15_to_34;
++
++    EXPECT_EQ(params.get<mio::abm::InfectionCourseModeParameter>(), mio::abm::InfectionCourseMode::Sojourn);
++
++    params.get<mio::abm::ViralLoadDistributions>()[{virus, age}] = {
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(8.0)),
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(2.0)),
++        mio::AbstractParameterDistribution(mio::ParameterDistributionConstant(-0.5))};
++    params.get<mio::abm::TimeExposedToNoSymptoms>()[{virus, age}] = mio::ParameterDistributionConstant(3.0);
++
++    auto counter = mio::Counter<uint32_t>(0);
++    auto prng    = mio::abm::PersonalRandomNumberGenerator(this->get_rng().get_key(), 0, counter);
++    auto stock   = mio::abm::Infection(prng, virus, age, params, mio::abm::TimePoint(0),
++                                       mio::abm::InfectionState::Exposed);
++
++    EXPECT_NEAR(stock.get_viral_load_parameters().incline, 2.0, 1e-9);
++    EXPECT_NEAR(stock.get_viral_load_parameters().decline, -0.5, 1e-9);
++    EXPECT_EQ(stock.get_infection_course()[1].second, mio::abm::InfectionState::InfectedNoSymptoms);
++    EXPECT_NEAR((stock.get_infection_course()[1].first - mio::abm::TimePoint(0)).days(), 3.0, 1e-3);
++}
+diff --git a/cpp/tests/test_abm_pcr_surveillance.cpp b/cpp/tests/test_abm_pcr_surveillance.cpp
+new file mode 100644
+index 00000000..5c355e4f
+--- /dev/null
++++ b/cpp/tests/test_abm_pcr_surveillance.cpp
+@@ -0,0 +1,511 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm/pcr_surveillance.h"
++#include "abm/model.h"
++#include "abm_helpers.h"
++#include "random_number_test.h"
++
++#include <map>
++
++using TestPcrSurveillance = RandomNumberTest;
++
++namespace
++{
++// Infected Persons test positive and uninfected Persons negative.
++mio::abm::PcrAssayParameters deterministic_assay()
++{
++    mio::abm::PcrAssayParameters params;
++    params.sample_adequacy = 1.0;
++    params.cutoff          = 1e9;
++    params.specificity     = 1.0;
++    return params;
++}
++
++// Survey of the whole population every day.
++mio::abm::TestingBudget survey_design(mio::abm::TimeSpan reporting_delay, int test_hour)
++{
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 1.0;
++    design.test_period_days      = 1;
++    design.test_hour             = test_hour;
++    design.reporting_delay       = reporting_delay;
++    return design;
++}
++} // namespace
++
++TEST_F(TestPcrSurveillance, inactiveByDefault)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home = model.add_location(mio::abm::LocationType::Home);
++    add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedNoSymptoms);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.run(mio::abm::TimePoint(0) + mio::abm::hours(8), mio::abm::hours(1), model);
++
++    EXPECT_TRUE(surveillance.get_resolved_records().empty());
++}
++
++TEST_F(TestPcrSurveillance, surveillanceTestsNonIsolatedPopulation)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedNoSymptoms, t0);
++    add_test_person(model, home, age_group_35_to_59, mio::abm::InfectionState::InfectedSymptoms, t0);
++    add_test_person(model, home, age_group_60_to_79, mio::abm::InfectionState::Susceptible, t0);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(survey_design(mio::abm::hours(0), t0.hour_of_day()), deterministic_assay(), 0.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    EXPECT_TRUE(surveillance.get_resolved_records().empty());
++
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++    const auto& records = surveillance.get_resolved_records();
++    ASSERT_EQ(records.size(), 3u);
++
++    int positives = 0;
++    for (const auto& r : records) {
++        EXPECT_EQ(r.source, mio::abm::TestSource::Survey);
++        positives += r.positive ? 1 : 0;
++    }
++    EXPECT_EQ(positives, 2);
++}
++
++TEST_F(TestPcrSurveillance, positiveResultIsDeferredByReportingDelay)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home = model.add_location(mio::abm::LocationType::Home);
++
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++    auto person_id =
++        add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedNoSymptoms, t0);
++    auto& person = model.get_person(person_id);
++    person.set_compliance(mio::abm::InterventionType::Isolation, 1.0);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(survey_design(mio::abm::hours(24), t0.hour_of_day()), deterministic_assay(), 0.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    EXPECT_FALSE(person.is_in_quarantine(t0, model.parameters));
++
++    surveillance.run(t0 + mio::abm::hours(23), mio::abm::hours(1), model);
++    EXPECT_FALSE(person.is_in_quarantine(t0 + mio::abm::hours(23), model.parameters));
++
++    surveillance.run(t0 + mio::abm::hours(24), mio::abm::hours(1), model);
++    EXPECT_TRUE(person.is_in_quarantine(t0 + mio::abm::hours(24), model.parameters));
++}
++
++/**
++ * @brief A repeat positive while isolating does not extend the isolation.
++ */
++TEST_F(TestPcrSurveillance, repeatPositiveDoesNotExtendIsolation)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++    auto id       = add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedNoSymptoms, t0);
++    auto& person  = model.get_person(id);
++    person.set_compliance(mio::abm::InterventionType::Isolation, 1.0);
++    const auto duration = model.parameters.get<mio::abm::QuarantineDuration>();
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(survey_design(mio::abm::days(1), t0.hour_of_day()), deterministic_assay(), 0.0);
++
++    // The first positive is reported on day 1.
++    const auto first_result = t0 + mio::abm::days(1);
++    int positives_while_isolating = 0;
++    for (auto t = t0; t < first_result + duration - mio::abm::hours(1); t += mio::abm::hours(1)) {
++        surveillance.run(t, mio::abm::hours(1), model);
++        for (const auto& r : surveillance.get_resolved_records()) {
++            if (r.positive && t > first_result && person.is_in_quarantine(t - mio::abm::hours(1), model.parameters)) {
++                ++positives_while_isolating;
++            }
++        }
++    }
++    ASSERT_GT(positives_while_isolating, 0);
++    EXPECT_TRUE(person.is_in_quarantine(first_result + duration - mio::abm::hours(1), model.parameters));
++    EXPECT_FALSE(person.is_in_quarantine(first_result + duration + mio::abm::hours(1), model.parameters));
++}
++
++TEST_F(TestPcrSurveillance, isolatedPersonsStayInTheSurveyFrame)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    auto isolating_id = add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::Susceptible, t0);
++    auto& isolating   = model.get_person(isolating_id);
++    isolating.set_compliance(mio::abm::InterventionType::Isolation, 1.0);
++    auto rng = mio::abm::PersonalRandomNumberGenerator(model.get_rng(), isolating);
++    isolating.start_isolation(rng, t0);
++    ASSERT_TRUE(isolating.is_in_quarantine(t0, model.parameters));
++
++    auto eligible_id = add_test_person(model, home, age_group_35_to_59, mio::abm::InfectionState::Susceptible, t0);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(survey_design(mio::abm::hours(0), t0.hour_of_day()), deterministic_assay(), 0.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++
++    const auto& records = surveillance.get_resolved_records();
++    ASSERT_EQ(records.size(), 2u);
++    const bool sampled_isolating =
++        records[0].person_id == isolating_id || records[1].person_id == isolating_id;
++    const bool sampled_eligible =
++        records[0].person_id == eligible_id || records[1].person_id == eligible_id;
++    EXPECT_TRUE(sampled_isolating);
++    EXPECT_TRUE(sampled_eligible);
++}
++
++TEST_F(TestPcrSurveillance, surveillanceRespectsCadence)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::Susceptible, t0);
++
++    mio::abm::TestingBudget design = survey_design(mio::abm::hours(1), t0.hour_of_day());
++    design.test_period_days        = 2;
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), 0.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_EQ(surveillance.get_resolved_records().size(), 1u);
++
++    const auto day1 = t0 + mio::abm::days(1);
++    surveillance.run(day1, mio::abm::hours(1), model);
++    surveillance.run(day1 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_TRUE(surveillance.get_resolved_records().empty());
++
++    const auto day2 = t0 + mio::abm::days(2);
++    surveillance.run(day2, mio::abm::hours(1), model);
++    surveillance.run(day2 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_EQ(surveillance.get_resolved_records().size(), 1u);
++}
++
++TEST_F(TestPcrSurveillance, noSameDayDoubleTestAcrossSurveyAndDiagnostic)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    // Eligible for both the survey and the diagnostic test.
++    add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++
++    mio::abm::TestingBudget design = survey_design(mio::abm::hours(0), t0.hour_of_day());
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/1.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++
++    EXPECT_EQ(surveillance.get_resolved_records().size(), 1u);
++}
++
++TEST_F(TestPcrSurveillance, minRetestGapBlocksBackToBackTesting)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    // Susceptible, so the Person never isolates.
++    add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::Susceptible, t0);
++
++    mio::abm::TestingBudget design = survey_design(mio::abm::hours(0), t0.hour_of_day());
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/0.0);
++
++    // The default min_retest_gap is two days.
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_EQ(surveillance.get_resolved_records().size(), 1u);
++
++    const auto day1 = t0 + mio::abm::days(1);
++    surveillance.run(day1, mio::abm::hours(1), model);
++    surveillance.run(day1 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_TRUE(surveillance.get_resolved_records().empty());
++
++    const auto day2 = t0 + mio::abm::days(2);
++    surveillance.run(day2, mio::abm::hours(1), model);
++    surveillance.run(day2 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_EQ(surveillance.get_resolved_records().size(), 1u);
++}
++
++TEST_F(TestPcrSurveillance, diagnosticCareSeekingTestsSymptomaticOnly)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    auto symptomatic_id = add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++    add_test_person(model, home, age_group_35_to_59, mio::abm::InfectionState::InfectedNoSymptoms, t0);
++    // Taken after all Persons are added, adding may reallocate.
++    auto& symptomatic = model.get_person(symptomatic_id);
++    symptomatic.set_compliance(mio::abm::InterventionType::Isolation, 1.0);
++
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 0.0;
++    design.test_hour             = t0.hour_of_day();
++    design.reporting_delay       = mio::abm::hours(1);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/1.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++
++    const auto& records = surveillance.get_resolved_records();
++    ASSERT_EQ(records.size(), 1u);
++    EXPECT_EQ(records.front().person_id, symptomatic_id);
++    EXPECT_EQ(records.front().source, mio::abm::TestSource::Diagnostic);
++    EXPECT_TRUE(records.front().positive);
++    EXPECT_TRUE(symptomatic.is_in_quarantine(t0 + mio::abm::hours(1), model.parameters));
++}
++
++TEST_F(TestPcrSurveillance, diagnosticOncePerEpisodeStopsRepeatTesting)
++{
++    // A symptomatic Person seeks a test every day for 10 days. Without isolation only the flag stops the repeats.
++    auto run_episode = [this](bool once_per_episode) {
++        mio::abm::Model model(num_age_groups);
++
++        // Symptomatic for the whole 10 days.
++        model.parameters.get<mio::abm::TimeInfectedSymptomsToRecovered>() =
++            mio::ParameterDistributionConstant(30.0);
++        model.parameters.get<mio::abm::SeverePerInfectedSymptoms>() = mio::UncertainValue<ScalarType>(0.0);
++
++        auto home     = model.add_location(mio::abm::LocationType::Home);
++        const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++        auto person_id =
++            add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++        auto& person = model.get_person(person_id);
++        person.set_compliance(mio::abm::InterventionType::Isolation, 0.0);
++
++        mio::abm::TestingBudget design;
++        design.event_budget_fraction       = 0.0;
++        design.test_hour                   = t0.hour_of_day();
++        design.reporting_delay             = mio::abm::hours(1);
++        design.min_retest_gap              = mio::abm::days(1);
++        design.diagnostic_once_per_episode = once_per_episode;
++
++        mio::abm::PcrSurveillance surveillance;
++        surveillance.configure(design, deterministic_assay(), /*p_careseek=*/1.0);
++
++        int diagnostic_positives = 0;
++        for (int day = 0; day < 10; ++day) {
++            const auto sample_time = t0 + mio::abm::days(day);
++            surveillance.run(sample_time, mio::abm::hours(1), model);
++            surveillance.run(sample_time + mio::abm::hours(1), mio::abm::hours(1), model);
++            for (const auto& record : surveillance.get_resolved_records()) {
++                EXPECT_EQ(record.source, mio::abm::TestSource::Diagnostic);
++                diagnostic_positives += record.positive ? 1 : 0;
++            }
++        }
++        EXPECT_FALSE(person.is_in_quarantine(t0 + mio::abm::days(10), model.parameters));
++        return diagnostic_positives;
++    };
++
++    EXPECT_EQ(run_episode(true), 1);
++    EXPECT_EQ(run_episode(false), 10);
++}
++
++TEST_F(TestPcrSurveillance, backgroundCareSeekingGivesTheDiagnosticStreamADenominator)
++{
++    // Nobody is symptomatic, so every diagnostic test comes from the background care-seeking.
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    constexpr int n_persons = 5;
++    for (int i = 0; i < n_persons; ++i) {
++        add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::Susceptible, t0);
++    }
++    for (auto& person : model.get_persons()) {
++        person.set_compliance(mio::abm::InterventionType::Isolation, 0.0);
++    }
++
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction    = 0.0;
++    design.test_hour                = t0.hour_of_day();
++    design.reporting_delay          = mio::abm::hours(1);
++    design.min_retest_gap           = mio::abm::days(2);
++    design.background_careseek_prob = 1.0;
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/0.0);
++
++    int tests = 0;
++    for (int day = 0; day < 6; ++day) {
++        const auto t = t0 + mio::abm::days(day);
++        surveillance.run(t, mio::abm::hours(1), model);
++        surveillance.run(t + mio::abm::hours(1), mio::abm::hours(1), model);
++        for (const auto& r : surveillance.get_resolved_records()) {
++            EXPECT_EQ(r.source, mio::abm::TestSource::Diagnostic);
++            EXPECT_FALSE(r.positive);
++            ++tests;
++        }
++    }
++    // Tested on days 0, 2 and 4 because of the retest gap.
++    EXPECT_EQ(tests, 3 * n_persons);
++    EXPECT_EQ(mio::abm::TestingBudget{}.background_careseek_prob, 0.0);
++}
++
++TEST_F(TestPcrSurveillance, backgroundCareSeekingSkipsTheSymptomaticStream)
++{
++    mio::abm::Model model(num_age_groups);
++    model.parameters.get<mio::abm::SeverePerInfectedSymptoms>() = mio::UncertainValue<ScalarType>(0.0);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    auto symptomatic_id =
++        add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++    auto susceptible_id = add_test_person(model, home, age_group_35_to_59, mio::abm::InfectionState::Susceptible, t0);
++    for (auto& person : model.get_persons()) {
++        person.set_compliance(mio::abm::InterventionType::Isolation, 0.0);
++    }
++
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction    = 0.0;
++    design.test_hour                = t0.hour_of_day();
++    design.reporting_delay          = mio::abm::hours(1);
++    design.background_careseek_prob = 1.0;
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/1.0);
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++
++    const auto& records = surveillance.get_resolved_records();
++    ASSERT_EQ(records.size(), 2u);
++    std::map<mio::abm::PersonId, bool> positive_by_person;
++    for (const auto& r : records) {
++        EXPECT_EQ(r.source, mio::abm::TestSource::Diagnostic);
++        positive_by_person[r.person_id] = r.positive;
++    }
++    EXPECT_TRUE(positive_by_person.at(symptomatic_id));
++    EXPECT_FALSE(positive_by_person.at(susceptible_id));
++}
++
++TEST_F(TestPcrSurveillance, surveyBudgetLargerThanTheFrameIsNotSilent)
++{
++    // The budget refers to the whole population, but only Persons outside the retest gap can be tested.
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++
++    constexpr int n_persons = 4;
++    for (int i = 0; i < n_persons; ++i) {
++        add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::Susceptible, t0);
++    }
++
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 1.0;
++    design.test_period_days      = 1;
++    design.test_hour             = t0.hour_of_day();
++    design.reporting_delay       = mio::abm::hours(1);
++    design.min_retest_gap        = mio::abm::days(2);
++
++    mio::abm::PcrSurveillance surveillance;
++    surveillance.configure(design, deterministic_assay(), /*p_careseek=*/0.0);
++
++    surveillance.run(t0, mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_EQ(surveillance.get_resolved_records().size(), static_cast<size_t>(n_persons));
++
++    surveillance.run(t0 + mio::abm::days(1), mio::abm::hours(1), model);
++    surveillance.run(t0 + mio::abm::days(1) + mio::abm::hours(1), mio::abm::hours(1), model);
++    EXPECT_TRUE(surveillance.get_resolved_records().empty());
++}
++
++/**
++ * @brief Near the cutoff a sample holds a few template copies, so repeated tests of the same Person disagree.
++ * At the cutoff a sample is positive with probability P(Poisson(copies_at_cutoff) > copies_at_cutoff), a bit under
++ * a half whatever copies_at_cutoff is; it only sets how sharply detection falls away on either side.
++ */
++TEST_F(TestPcrSurveillance, countingProcessAtTheLimitOfDetection)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++    auto id       = add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++    auto& person  = model.get_person(id);
++    auto rng      = mio::abm::PersonalRandomNumberGenerator(model.get_rng(), person);
++
++    // The Person's own viral load is irrelevant here: the intercept is shifted so that the sample sits exactly at
++    // the cutoff, where copies_at_cutoff = 3 expected copies give 1 - exp(-3) = 95% detection.
++    auto assay              = deterministic_assay();
++    assay.sigma             = 0.0;
++    assay.cutoff            = 40.0;
++    assay.copies_at_cutoff  = 8.0;
++    assay.a                 = 40.0 + assay.b * person.get_infection().get_viral_load(t0);
++
++    constexpr int n = 4000;
++    auto share      = [&]() {
++        int positives = 0;
++        for (int i = 0; i < n; ++i) {
++            positives += person.get_tested_pcr(rng, t0, assay).first ? 1 : 0;
++        }
++        return positives / double(n);
++    };
++    EXPECT_NEAR(share(), 0.41, 0.03);
++
++    // Two Ct below it the reaction receives four times the template, and three above it a tenth.
++    assay.a -= 2.0;
++    EXPECT_GT(share(), 0.95);
++    assay.a += 5.0;
++    EXPECT_LT(share(), 0.05);
++}
++
++/**
++ * @brief After the end of the viral load curve, a Person is tested like an uninfected Person.
++ */
++TEST_F(TestPcrSurveillance, recoveredPersonPastTheirCurveCanTestFalsePositive)
++{
++    mio::abm::Model model(num_age_groups);
++    auto home     = model.add_location(mio::abm::LocationType::Home);
++    const auto t0 = mio::abm::TimePoint(0) + mio::abm::hours(8);
++    auto id       = add_test_person(model, home, age_group_15_to_34, mio::abm::InfectionState::InfectedSymptoms, t0);
++    auto& person  = model.get_person(id);
++    auto rng      = mio::abm::PersonalRandomNumberGenerator(model.get_rng(), person);
++
++    auto assay            = deterministic_assay();
++    assay.sigma           = 0.0;
++    assay.cutoff          = 40.0;
++    assay.specificity     = 0.0;
++    assay.contam_mean     = 37.0;
++    assay.contam_sd       = 0.0;
++
++    const auto end = person.get_infection().get_end_date();
++    ASSERT_LT(t0, end);
++    const auto on_curve = person.get_tested_pcr(rng, t0, assay).second;
++    EXPECT_NE(on_curve, 37.0);
++
++    const auto after = end + mio::abm::days(30);
++    const auto [positive, ct] = person.get_tested_pcr(rng, after, assay);
++    EXPECT_EQ(ct, 37.0);
++    EXPECT_TRUE(positive);
++}
+diff --git a/cpp/tests/test_abm_serialization.cpp b/cpp/tests/test_abm_serialization.cpp
+index 7fd48dda..10b4072d 100644
+--- a/cpp/tests/test_abm_serialization.cpp
++++ b/cpp/tests/test_abm_serialization.cpp
+@@ -110,6 +110,8 @@ TEST(TestAbmSerialization, Infection)
+     viral_load["incline"]               = Json::Value((double)i++);
+     viral_load["peak"]                  = Json::Value((double)i++);
+     viral_load["start_date"]["seconds"] = Json::Int(i++);
++    viral_load["tail_decline"]          = Json::Value((double)i++);
++    viral_load["tail_start"]            = Json::Value((double)i++);
+ 
+     Json::Value reference_json;
+     reference_json["infection_course"]             = Json::Value(Json::arrayValue);
+@@ -118,6 +120,8 @@ TEST(TestAbmSerialization, Infection)
+     reference_json["log_norm_alpha"]               = Json::Value((double)i++);
+     reference_json["log_norm_beta"]                = Json::Value((double)i++);
+     reference_json["individual_viral_shed_factor"] = Json::Value((double)i++);
++    reference_json["post_peak_decay"]              = Json::Value((double)i++);
++    reference_json["transmission_follows_viral_load"] = Json::Value((bool)1);
+     reference_json["detected"]                     = Json::Value((bool)0);
+ 
+     test_json_serialization<mio::abm::Infection>(reference_json);
+@@ -251,7 +255,10 @@ TEST(TestAbmSerialization, Model)
+ 
+     unsigned i = 1; // counter s.t. members have different values
+ 
+-    Json::Value abm_parameters = mio::serialize_json(mio::abm::Parameters(i++)).value();
++    mio::abm::Parameters parameters(i++);
++    // NaN, the default of end_level, does not compare equal to itself.
++    parameters.get<mio::abm::ViralKineticsParameter>().end_level = 0.0;
++    Json::Value abm_parameters = mio::serialize_json(parameters).value();
+ 
+     Json::Value reference_json;
+ 
+diff --git a/cpp/tests/test_abm_surveillance.cpp b/cpp/tests/test_abm_surveillance.cpp
+new file mode 100644
+index 00000000..1c2ce1c7
+--- /dev/null
++++ b/cpp/tests/test_abm_surveillance.cpp
+@@ -0,0 +1,173 @@
++/*
++* Copyright (C) 2020-2026 MEmilio
++*
++* Authors: Nils Wassmuth
++*
++* Contact: Martin J. Kuehn <Martin.Kuehn@DLR.de>
++*
++* Licensed under the Apache License, Version 2.0 (the "License");
++* you may not use this file except in compliance with the License.
++* You may obtain a copy of the License at
++*
++*     http://www.apache.org/licenses/LICENSE-2.0
++*
++* Unless required by applicable law or agreed to in writing, software
++* distributed under the License is distributed on an "AS IS" BASIS,
++* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++* See the License for the specific language governing permissions and
++* limitations under the License.
++*/
++#include "abm_surveillance/forward_pass.h"
++#include "abm_surveillance/population.h"
++#include "abm_surveillance/surveillance_parameters.h"
++#include "random_number_test.h"
++
++#include <cmath>
++
++using TestAbmSurveillance = RandomNumberTest;
++
++TEST_F(TestAbmSurveillance, applyParameters)
++{
++    auto population = mio::abm_surveillance::build_simple_population(10);
++    auto& model     = population.model;
++
++    const auto settings = mio::abm_surveillance::apply_parameters(
++        model,
++        {{"beta", 0.5},
++         {"t_peak", 4.0},
++         {"onset_ratio", 0.8},
++         {"care_seeking_prob", 0.3},
++         {"ct_intercept", 40.0},
++         {"ct_offset", 2.0}},
++        population.isolation);
++    EXPECT_EQ(model.parameters.get<mio::abm::InfectionCourseModeParameter>(),
++              mio::abm::InfectionCourseMode::DerivedFromViralLoad);
++    const auto beta = model.parameters.get<mio::abm::InfectionRateFromViralShed>()[{mio::abm::VirusVariant::Wildtype}];
++    EXPECT_EQ(beta, 0.5);
++    EXPECT_EQ(model.parameters.get<mio::abm::ViralKineticsParameter>().t_peak_median, 4.0);
++    EXPECT_EQ(model.parameters.get<mio::abm::OnsetOffsetParameter>().ratio, 0.8);
++    EXPECT_EQ(settings.care_seeking_prob, 0.3);
++    EXPECT_EQ(settings.assay.a, 42.0);
++
++    EXPECT_THROW(mio::abm_surveillance::apply_parameters(model, {{"t_incubation", 5.0}}, population.isolation),
++                 std::invalid_argument);
++    EXPECT_THROW(mio::abm_surveillance::apply_parameters(model, {{"symptom_prob", 1.5}}, population.isolation),
++                 std::invalid_argument);
++    EXPECT_THROW(mio::abm_surveillance::apply_parameters(model, {{"t_symptomatic", 7.0}}, population.isolation),
++                 std::invalid_argument);
++    EXPECT_THROW(mio::abm_surveillance::apply_parameters(model, {{"lod", 6.0}}, population.isolation),
++                 std::invalid_argument);
++}
++
++TEST_F(TestAbmSurveillance, sampleInfectionCourses)
++{
++    const auto population = mio::abm_surveillance::build_simple_population(10);
++    const std::map<std::string, ScalarType> params{{"t_peak_log_sd", 0.0}, {"v_peak_sd", 0.0},
++                                                   {"clearance_log_sd", 0.0}, {"t_peak", 5.0},
++                                                   {"v_peak_mean", 8.0}, {"clearance", 10.0},
++                                                   {"lod", 2.0}, {"symptom_prob", 0.0}};
++    const auto courses = mio::abm_surveillance::sample_infection_courses(population, params, 5, 1);
++    ASSERT_EQ(courses.rows(), 5);
++    ASSERT_EQ(courses.cols(), 11);
++    for (Eigen::Index i = 0; i < courses.rows(); ++i) {
++        // Asymptomatic with deterministic kinetics: clearance 10 * 0.72 days after the peak at day 5.
++        // Columns 0 and 9 are what the assay detects: with the default Ct model that is a viral load of
++        // (49.593 - 40) / 3.6097 = 2.66, crossed on the way up and again on the way down.
++        const double detect_at = (49.593 - 40.0) / 3.6097;
++        EXPECT_NEAR(courses(i, 0), detect_at / 1.6, 1.0 / 24);
++        EXPECT_NEAR(courses(i, 1), 5.0, 1e-9);
++        EXPECT_TRUE(std::isnan(courses(i, 2)));
++        EXPECT_NEAR(courses(i, 4), 5.0 + 8.0 / (6.0 / 7.2), 1e-3);
++        // The curve runs on below what the assay can see, so detectability ends before the curve does.
++        EXPECT_NEAR(courses(i, 9), 5.0 + (8.0 - detect_at) / (6.0 / 7.2), 1.0 / 24);
++        EXPECT_LT(courses(i, 9), courses(i, 4));
++        EXPECT_GT(courses(i, 10), 0.0);
++        EXPECT_LT(courses(i, 10), courses(i, 4));
++        EXPECT_GT(courses(i, 5), 0.0);
++        EXPECT_TRUE(std::isnan(courses(i, 7)));               // asymptomatic: no onset to split at
++        EXPECT_GT(courses(i, 8), courses(i, 6) * courses(i, 6)); // E[t^2] > E[t]^2
++    }
++
++    // Random kinetics are reproducible given the seed.
++    const auto first  = mio::abm_surveillance::sample_infection_courses(population, {}, 5, 1);
++    const auto second = mio::abm_surveillance::sample_infection_courses(population, {}, 5, 1);
++    EXPECT_EQ(first.col(1), second.col(1));
++    EXPECT_EQ(first.col(5), second.col(5));
++    EXPECT_NE(first.col(1), mio::abm_surveillance::sample_infection_courses(population, {}, 5, 2).col(1));
++}
++
++TEST_F(TestAbmSurveillance, forwardPass)
++{
++    const auto population = mio::abm_surveillance::build_simple_population(200);
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 0.1;
++
++    const auto out = mio::abm_surveillance::forward_pass(population, {{"beta", 0.2}, {"care_seeking_prob", 0.5}},
++                                                         design, true, 20, 0.1, 0.0);
++    EXPECT_EQ(out.at("positives").cols(), 8);
++    EXPECT_EQ(out.at("negatives").cols(), 5);
++    EXPECT_EQ(out.at("compartments").rows(), 20);
++    EXPECT_GE(out.at("n_ever_infected")(0, 0), 1.0);
++    // Every Person is counted in exactly one InfectionState per day.
++    EXPECT_NEAR(out.at("compartments").row(0).sum(), 200.0, 1e-9);
++    EXPECT_GT(out.at("positives").rows() + out.at("negatives").col(4).sum(), 0.0);
++    // The last column is the time since the tested Person's infection began, NaN if never infected.
++    const auto& positives = out.at("positives");
++    for (Eigen::Index i = 0; i < positives.rows(); ++i) {
++        EXPECT_TRUE(std::isnan(positives(i, 7)) || positives(i, 7) >= 0.0);
++    }
++}
++
++TEST_F(TestAbmSurveillance, forwardPassTestHour)
++{
++    const auto population = mio::abm_surveillance::build_simple_population(200);
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 0.1;
++    design.test_hour             = 14;
++
++    // A test in the afternoon belongs to the day it is taken on.
++    const auto out = mio::abm_surveillance::forward_pass(population, {{"beta", 0.2}}, design, false, 10, 0.1, 0.0);
++    ASSERT_GT(out.at("negatives").rows(), 0);
++    EXPECT_EQ(out.at("negatives").col(0).minCoeff(), 0.0);
++
++    design.test_hour = 24;
++    EXPECT_THROW(mio::abm_surveillance::forward_pass(population, {{"beta", 0.2}}, design), std::invalid_argument);
++}
++
++TEST_F(TestAbmSurveillance, forwardPassSeed)
++{
++    const auto population = mio::abm_surveillance::build_simple_population(200);
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 0.1;
++    const auto run = [&](std::uint64_t seed) {
++        return mio::abm_surveillance::forward_pass(population, {{"beta", 0.2}, {"care_seeking_prob", 0.5}}, design,
++                                                   true, 20, 0.1, 0.0, seed);
++    };
++
++    // A nonzero seed fixes the whole run.
++    const auto first  = run(7);
++    const auto second = run(7);
++    EXPECT_EQ(first.at("compartments"), second.at("compartments"));
++    EXPECT_EQ(first.at("negatives"), second.at("negatives"));
++    ASSERT_EQ(first.at("positives").rows(), second.at("positives").rows());
++    // Without the infection age, which is NaN for a false positive.
++    EXPECT_EQ(first.at("positives").leftCols(7), second.at("positives").leftCols(7));
++    EXPECT_NE(first.at("compartments"), run(8).at("compartments"));
++}
++
++TEST_F(TestAbmSurveillance, forwardPassImportUntilDay)
++{
++    const auto population = mio::abm_surveillance::build_simple_population(200);
++    mio::abm::TestingBudget design;
++    design.event_budget_fraction = 0.1;
++    const auto ever_infected = [&](int import_until_day) {
++        return mio::abm_surveillance::forward_pass(population, {{"beta", 0.2}, {"care_seeking_prob", 0.5}}, design,
++                                                   false, 10, 0.0, 5.0, 1, import_until_day)
++            .at("n_ever_infected")(0, 0);
++    };
++
++    // Nobody is infected at the start, so every infection goes back to an importation.
++    EXPECT_EQ(ever_infected(0), 0.0);
++    EXPECT_GT(ever_infected(3), 0.0);
++    EXPECT_GT(ever_infected(-1), 0.0);
++}
+diff --git a/pycode/memilio-simulation/CMakeLists.txt b/pycode/memilio-simulation/CMakeLists.txt
+index c5cdfda7..7148ecce 100644
+--- a/pycode/memilio-simulation/CMakeLists.txt
++++ b/pycode/memilio-simulation/CMakeLists.txt
+@@ -109,10 +109,22 @@ endfunction()
+ 
+ # build python extensions
+ add_pymio_module(_simulation_abm
+-    LINKED_LIBRARIES memilio abm
++    LINKED_LIBRARIES memilio abm abm_surveillance
+     SOURCES memilio/simulation/bindings/models/abm.cpp
+ )
+ 
++# The build stamp abm.__build__, regenerated on every build so it follows source edits without reconfiguring.
++set(ABM_BUILD_INFO_HEADER ${CMAKE_CURRENT_BINARY_DIR}/abm_build_info.h)
++add_custom_target(abm_build_info_gen
++    BYPRODUCTS ${ABM_BUILD_INFO_HEADER}
++    COMMAND ${CMAKE_COMMAND}
++            -DREPO_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/../..
++            -DOUT_FILE=${ABM_BUILD_INFO_HEADER}
++            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/abm_build_info.cmake
++    COMMENT "Stamping ABM build provenance")
++add_dependencies(_simulation_abm abm_build_info_gen)
++target_include_directories(_simulation_abm PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
++
+ add_pymio_module(_simulation
+     LINKED_LIBRARIES memilio
+     SOURCES memilio/simulation/bindings/simulation.cpp
+diff --git a/pycode/memilio-simulation/cmake/abm_build_info.cmake b/pycode/memilio-simulation/cmake/abm_build_info.cmake
+new file mode 100644
+index 00000000..333357c7
+--- /dev/null
++++ b/pycode/memilio-simulation/cmake/abm_build_info.cmake
+@@ -0,0 +1,46 @@
++# Generates abm_build_info.h with the build stamp of the ABM, exposed as abm.__build__:
++# "<git short revision>[-dirty]+<hash of the ABM and surveillance sources>". The source hash distinguishes
++# builds from different uncommitted trees. Runs at build time, expects REPO_ROOT and OUT_FILE.
++# MIO_ABM_BUILD_REV sets the revision for trees without .git, e.g. a copy on a cluster.
++cmake_minimum_required(VERSION 3.13)
++
++set(_rev "nogit")
++if(NOT "$ENV{MIO_ABM_BUILD_REV}" STREQUAL "")
++    set(_rev "$ENV{MIO_ABM_BUILD_REV}")
++else()
++    find_package(Git QUIET)
++    if(GIT_FOUND)
++        execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
++            WORKING_DIRECTORY ${REPO_ROOT} OUTPUT_VARIABLE _git_rev
++            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _rc)
++        if(_rc EQUAL 0 AND NOT _git_rev STREQUAL "")
++            set(_rev "${_git_rev}")
++            execute_process(COMMAND ${GIT_EXECUTABLE} status --porcelain --untracked-files=no
++                WORKING_DIRECTORY ${REPO_ROOT} OUTPUT_VARIABLE _status
++                OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
++            if(NOT _status STREQUAL "")
++                set(_rev "${_rev}-dirty")
++            endif()
++        endif()
++    endif()
++endif()
++
++file(GLOB _sources
++    "${REPO_ROOT}/cpp/models/abm/*.h"
++    "${REPO_ROOT}/cpp/models/abm/*.cpp"
++    "${REPO_ROOT}/cpp/models/abm_surveillance/*.h"
++    "${REPO_ROOT}/cpp/models/abm_surveillance/*.cpp")
++list(SORT _sources)
++set(_acc "")
++foreach(_f ${_sources})
++    file(SHA256 "${_f}" _h)
++    get_filename_component(_n "${_f}" NAME)
++    string(APPEND _acc "${_n}:${_h}\n")
++endforeach()
++string(SHA256 _full "${_acc}")
++string(SUBSTRING "${_full}" 0 8 _short)
++
++# Written via a temporary file and copy_if_different, so an unchanged stamp does not force a relink.
++file(WRITE "${OUT_FILE}.tmp" "// Generated by cmake/abm_build_info.cmake. Do not edit.\n#pragma once\n#define MIO_ABM_BUILD_INFO \"${_rev}+${_short}\"\n")
++execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OUT_FILE}.tmp" "${OUT_FILE}")
++file(REMOVE "${OUT_FILE}.tmp")
+diff --git a/pycode/memilio-simulation/memilio/simulation/abm.py b/pycode/memilio-simulation/memilio/simulation/abm.py
+index 24f95dee..f2fa0f7c 100644
+--- a/pycode/memilio-simulation/memilio/simulation/abm.py
++++ b/pycode/memilio-simulation/memilio/simulation/abm.py
+@@ -23,3 +23,6 @@ Python bindings for MEmilio ABM model.
+ """
+ 
+ from memilio.simulation._simulation_abm import *
++
++# `import *` skips dunder names such as the build stamp.
++from memilio.simulation._simulation_abm import __build__
+diff --git a/pycode/memilio-simulation/memilio/simulation/bindings/models/abm.cpp b/pycode/memilio-simulation/memilio/simulation/bindings/models/abm.cpp
+index 289395bf..88b4b91c 100644
+--- a/pycode/memilio-simulation/memilio/simulation/bindings/models/abm.cpp
++++ b/pycode/memilio-simulation/memilio/simulation/bindings/models/abm.cpp
+@@ -26,12 +26,18 @@
+ #include "utils/index.h"
+ 
+ //Includes from MEmilio
++#include "abm/pcr_surveillance.h"
+ #include "abm/simulation.h"
++#include "abm_surveillance/forward_pass.h"
++#include "abm_surveillance/population.h"
++#include "abm_build_info.h"
+ 
+ #include "pybind11/attr.h"
+ #include "pybind11/cast.h"
+ #include "pybind11/pybind11.h"
+ #include "pybind11/operators.h"
++#include <pybind11/eigen.h>
++#include <pybind11/stl.h>
+ #include <cstdint>
+ #include <type_traits>
+ 
+@@ -234,6 +240,48 @@ PYBIND11_MODULE(_simulation_abm, m)
+         .def_property_readonly("model", py::overload_cast<>(&mio::abm::Simulation<>::get_model));
+ 
+     m.attr("__version__") = "dev";
++    m.attr("__build__") = MIO_ABM_BUILD_INFO;
++
++    py::class_<mio::abm::TestingBudget>(m, "TestingBudget")
++        .def(py::init([](ScalarType event_budget_fraction, int test_period_days, int test_hour,
++                         ScalarType reporting_delay_days, ScalarType min_retest_gap_days,
++                         bool diagnostic_once_per_episode, ScalarType background_careseek_prob) {
++                 mio::abm::TestingBudget design;
++                 design.event_budget_fraction       = event_budget_fraction;
++                 design.test_period_days            = test_period_days;
++                 design.test_hour                   = test_hour;
++                 design.reporting_delay             = mio::abm::days(reporting_delay_days);
++                 design.min_retest_gap              = mio::abm::days(min_retest_gap_days);
++                 design.diagnostic_once_per_episode = diagnostic_once_per_episode;
++                 design.background_careseek_prob    = background_careseek_prob;
++                 return design;
++             }),
++             py::arg("event_budget_fraction") = 0.01, py::arg("test_period_days") = 1, py::arg("test_hour") = 8,
++             py::arg("reporting_delay_days") = 1.0, py::arg("min_retest_gap_days") = 2.0,
++             py::arg("diagnostic_once_per_episode") = true, py::arg("background_careseek_prob") = 0.0)
++        .def_readwrite("event_budget_fraction", &mio::abm::TestingBudget::event_budget_fraction)
++        .def_readwrite("test_period_days", &mio::abm::TestingBudget::test_period_days)
++        .def_readwrite("test_hour", &mio::abm::TestingBudget::test_hour)
++        .def_readwrite("diagnostic_once_per_episode", &mio::abm::TestingBudget::diagnostic_once_per_episode)
++        .def_readwrite("background_careseek_prob", &mio::abm::TestingBudget::background_careseek_prob);
++
++    py::class_<mio::abm_surveillance::Population>(m, "SurveillancePopulation");
++
++    m.def("build_simple_population", &mio::abm_surveillance::build_simple_population,
++          py::arg("total_population"), py::call_guard<py::gil_scoped_release>());
++
++    m.def("forward_pass", &mio::abm_surveillance::forward_pass, py::arg("population"), py::arg("params"),
++          py::arg("design"), py::arg("return_compartments") = false, py::arg("sim_days") = 30,
++          py::arg("initial_exposed_frac") = 0.1, py::arg("import_rate_per_day") = 0.0, py::arg("seed") = 0,
++          py::arg("import_until_day") = -1, py::call_guard<py::gil_scoped_release>());
++
++    m.def("sample_infection_courses", &mio::abm_surveillance::sample_infection_courses, py::arg("population"),
++          py::arg("params"), py::arg("n") = 4000, py::arg("seed") = 4242, py::call_guard<py::gil_scoped_release>());
++
++    m.def("mean_daily_contacts", &mio::abm_surveillance::mean_daily_contacts, py::arg("population"),
++          py::arg("num_days") = 1, py::call_guard<py::gil_scoped_release>());
++
++    m.attr("C_MEAN_CONTACTS_PER_DAY") = mio::abm_surveillance::C_MEAN_CONTACTS_PER_DAY;
+ }
+ 
+ PYMIO_IGNORE_VALUE_TYPE(decltype(std::declval<mio::abm::Model>().get_locations()))

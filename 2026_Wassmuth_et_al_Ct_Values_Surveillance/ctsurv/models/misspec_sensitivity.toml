@@ -1,0 +1,135 @@
+# misspec_sensitivity: the full document with only these changes -- one sample in five inadequate (peak sensitivity 0.80, Kucirka).
+#   sample_adequacy = 0.8
+# Every value is explained in full.toml. Written by
+# scripts/tools/make_variant_documents.py: change that, not this file.
+
+[document]
+name = "misspec_sensitivity"
+
+[population]
+contacts_per_day = 10.0
+
+[regimes.open]
+seed_per_100k_lo = 0
+seed_per_100k_hi = 0
+import_per_10k_lo = 0.5
+import_per_10k_hi = 3.0
+sim_days = 150
+first_window = 45
+implied_r0_median = 0.85
+
+[regimes.closed]
+seed_per_100k_lo = 50
+seed_per_100k_hi = 200
+import_per_10k_lo = 0.0
+import_per_10k_hi = 0.0
+sim_days = 150
+first_window = 30
+introduction_days = 14
+implied_r0_median = 1.7
+
+[within_host]
+t_symptomatic_log_sd = 0.55
+t_peak_log_sd = 0.35
+v_peak_mean = 7.6
+v_peak_sd = 1.16
+v_peak_min = 5.0
+v_peak_max = 10.0
+clearance_log_sd = 0.30
+clearance_factor_asymptomatic = 0.72
+lod = 2.0
+end_level = 1.0
+shed_decay_rate = 0.9
+onset_log_sd = 0.3
+tail_level = 3.212
+tail_duration = 7.0
+tail_duration_log_sd = 0.8
+
+[infectiousness]
+shed_alpha = -7.0
+shed_beta = 1.0
+shed_factor_log_sd = 1.27
+
+[assay]
+ct_intercept = 49.593
+ct_slope = 3.6097
+ct_noise_sd = 0.5
+ct_cutoff = 42.0
+sample_adequacy = 0.8
+swab_log_sd = 0.9
+copies_at_cutoff = 8.0
+specificity = 0.9995
+contamination_ct_mean = 37.0
+contamination_ct_sd = 1.5
+lab_offset_sd = 3.0
+
+[surveillance]
+reporting_delay_days = 1
+min_retest_gap_days = 2
+test_hour = 8
+background_careseek_prob = 0.002
+diagnostic_once_per_episode = true
+
+[isolation]
+quarantine_duration_days = 10.0
+
+[priors.beta]
+family = "lognormal"
+spread = 0.30
+
+[priors.symptom_prob]
+family = "logitnormal"
+median = 0.6
+spread = 0.5
+
+[priors.t_symptomatic]
+family = "lognormal"
+median = 9.0
+spread = 0.25
+
+[priors.care_seeking_prob]
+family = "logitnormal"
+median = 0.19
+spread = 0.5
+
+[priors.t_peak]
+family = "lognormal"
+median = 5.5
+spread = 0.15
+
+[priors.clearance]
+family = "lognormal"
+median = 9.68
+spread = 0.20
+
+[priors.onset_ratio]
+family = "lognormal"
+median = 0.90
+spread = 0.15
+
+[prior_settings.sarscov2]
+
+[prior_settings.broad]
+t_peak = { spread = 0.50 }
+clearance = { spread = 0.45 }
+
+[calibration]
+s_bar = 1.3998
+
+[variation]
+beta_s_bar = 1.3998
+
+[variation.per_run.v_peak_mean]
+family = "normal"
+median = 7.6
+spread = 0.3
+
+[variation.per_run.tail_duration]
+family = "lognormal"
+median = 7.0
+spread = 0.3
+
+[variation.per_run.tail_level]
+family = "normal"
+median = 3.212
+spread = 0.277

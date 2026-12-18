@@ -1,0 +1,11 @@
+_deps/memilio-src/pycode/memilio-simulation
+numpy==2.5.2
+scipy==1.18.0
+bayesflow==2.0.13
+keras==3.15.1
+jax==0.11.0
+jaxlib==0.11.0
+tqdm==4.70.0
+matplotlib==3.11.1
+pandas==3.0.5
+pytest==9.1.1

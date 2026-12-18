@@ -1,0 +1,22 @@
+[project]
+name = "ctsurv"
+version = "0.1.0"
+description = "What Ct values of surveillance PCR tests add over counts of positives: simulation-based inference on the MEmilio surveillance ABM."
+requires-python = ">=3.11"
+# Metadata only: the scripts run from the folder (scripts/env.sh sets PYTHONPATH), and the
+# environment is installed from requirements.txt, which pins every package.
+# memilio-simulation (the compiled ABM) is built from the MEmilio repository, not from PyPI.
+dependencies = ["numpy", "scipy", "bayesflow==2.0.13", "keras==3.15.1", "jax==0.11.0", "jaxlib==0.11.0", "tqdm", "matplotlib", "pandas"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ctsurv*"]
+
+[tool.setuptools.package-data]
+ctsurv = ["models/*.toml"]
