@@ -1,0 +1,5 @@
+build/
+results/
+figures/
+data/
+__pycache__/
