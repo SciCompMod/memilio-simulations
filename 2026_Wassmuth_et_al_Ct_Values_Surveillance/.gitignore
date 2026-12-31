@@ -1,0 +1,11 @@
+results
+build/
+docs/
+__pycache__/
+*.pyc
+.pytest_cache/
+# third-party cohort data, cloned by hand (scripts/external/README.md)
+scripts/external/CtTrajectories
+scripts/external/SC2-kinetics-immune-history
+scripts/external/SARS-CoV-2-VL-paper
+scripts/external/fits_kissler.csv
